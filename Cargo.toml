@@ -16,7 +16,7 @@ chrono-tz = "0.10"
 dom_query = "0.29"
 dom_smoothie = "0.19"
 encoding_rs = "0.8"
-epub-builder = "0.8"
+epub-builder = { version = "0.8", default-features = false, features = ["zip-library"] }
 feed-rs = "3.0"
 futures-util = "0.3"
 rand = "0.9"

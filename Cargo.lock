@@ -727,7 +727,6 @@ dependencies = [
  "html-escape",
  "log",
  "once_cell",
- "tempfile",
  "thiserror",
  "upon",
  "uuid",

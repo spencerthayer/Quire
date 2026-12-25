@@ -53,9 +53,9 @@ Keep the following responsibilities decoupled into separate modules so any exter
 2. **Database & Migrations** (`src/db/`)
 3. **Feed Management, Fetching, Parsing & Scheduling** (`src/feeds/mod.rs`, `src/feeds/fetcher.rs`, `src/feeds/parser.rs`, `src/feeds/scheduler.rs`, `src/feeds/validation.rs`)
 4. **Article Normalization, Extraction, Sanitization & Storage** (`src/articles/mod.rs`, `src/articles/normalizer.rs`, `src/articles/extractor.rs`, `src/articles/sanitizer.rs`)
-5. **AI Processing** (`src/ai/` when implemented in Phase 4)
+5. **AI Processing** (`src/ai/`)
 6. **Edition Composition** (`src/editions/`)
-7. **Publication Export** (`src/export/` when implemented in Phase 5)
+7. **Publication Export** (`src/export/`)
 8. **External Delivery (ElevenReader)** (`src/delivery/` when implemented in Phase 6)
 9. **Web Interface & HTTP Handlers** (`src/web/`, `templates/`, `static/`)
 

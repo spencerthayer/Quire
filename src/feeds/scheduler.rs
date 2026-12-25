@@ -19,6 +19,8 @@ use crate::articles::{
 };
 use crate::config::{AppConfig, RuntimeIngestionConfig};
 use crate::db;
+use crate::editions::recover_interrupted_editions;
+use crate::editions::worker::EditionWorker;
 use crate::error::{AppError, AppResult};
 use crate::feeds::fetcher::{
     FetchErrorCategory, FetchOutcome, FetchRequestOptions, fetch_url_with_retries_cancellable,
@@ -137,11 +139,13 @@ impl IngestionCoordinator {
         let recovered_fetches = recover_interrupted_fetches(&self.pool).await?;
         let recovered_extractions = recover_interrupted_extractions(&self.pool).await?;
         let recovered_ai_jobs = recover_interrupted_ai_jobs(&self.pool).await?;
-        if recovered_fetches + recovered_extractions + recovered_ai_jobs > 0 {
+        let recovered_editions = recover_interrupted_editions(&self.pool).await?;
+        if recovered_fetches + recovered_extractions + recovered_ai_jobs + recovered_editions > 0 {
             info!(
                 recovered_fetches,
                 recovered_extractions,
                 recovered_ai_jobs,
+                recovered_editions,
                 "Recovered interrupted background work on startup"
             );
         }
@@ -334,6 +338,15 @@ impl IngestionCoordinator {
         )
     }
 
+    pub fn edition_worker(&self) -> EditionWorker {
+        EditionWorker::new(
+            self.pool.clone(),
+            self.config.clone(),
+            self.wake_notify.clone(),
+            self.shutdown_tx.subscribe(),
+        )
+    }
+
     async fn run_retention_loop(&self) -> bool {
         let mut shutdown_rx = self.shutdown_tx.subscribe();
         while !*shutdown_rx.borrow() {
@@ -354,6 +367,7 @@ impl IngestionCoordinator {
     /// 2. Extraction dispatcher loop
     /// 3. Article retention loop (startup, hourly, and on `notify_workers()`)
     /// 4. AI worker loop, which only reads stored articles
+    /// 5. Edition loop, which schedules and builds publications
     ///
     /// Both dispatchers poll every `poll_interval` (default 5s) or wake immediately
     /// on `notify_workers()`, re-read runtime concurrency limits before every claim,
@@ -365,6 +379,7 @@ impl IngestionCoordinator {
         let retention_coord = self.clone();
         let ai_worker = self.ai_worker();
         let ai_wake = self.wake_notify.clone();
+        let edition_worker = self.edition_worker();
         let poll = poll_interval.min(Duration::from_secs(5));
 
         tokio::spawn(async move {
@@ -385,12 +400,20 @@ impl IngestionCoordinator {
 
             let ai_handle = tokio::spawn(ai_worker.run_loop(poll, ai_wake));
 
-            let (f_res, e_res, r_res, a_res) =
-                tokio::join!(feed_handle, extract_handle, retention_handle, ai_handle);
+            let edition_handle = tokio::spawn(edition_worker.run_loop(poll));
+
+            let (f_res, e_res, r_res, a_res, ed_res) = tokio::join!(
+                feed_handle,
+                extract_handle,
+                retention_handle,
+                ai_handle,
+                edition_handle
+            );
             let f_clean = f_res.unwrap_or(false);
             let e_clean = e_res.unwrap_or(false);
             let r_clean = r_res.unwrap_or(false);
-            let clean = f_clean && e_clean && r_clean && a_res.unwrap_or(false);
+            let clean =
+                f_clean && e_clean && r_clean && a_res.unwrap_or(false) && ed_res.unwrap_or(false);
 
             if clean {
                 info!("scheduler_stopped");

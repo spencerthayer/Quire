@@ -160,13 +160,14 @@
                 {% endif %}
             </div>
         </div>
-        <h3>AI Analysis</h3>
-        <p class="form-help">Article text is sent to the configured server. The API key can only be set with <span class="mono">QUIRE_AI_API_KEY</span>.</p>
+        {% for (heading, note, items) in option_groups %}
+        <h3>{{ heading }}</h3>
+        <p class="form-help">{{ note }}</p>
         <div class="form-grid">
-            {% for item in ai_settings %}
+            {% for item in items %}
             <div class="form-group">
                 <label for="{{ item.key }}">{{ item.label }}</label>
-                {% if item.key == "ai_enabled" %}
+                {% if item.value == "true" || item.value == "false" %}
                 <select id="{{ item.key }}" name="{{ item.key }}" {% if !item.editable_in_ui %}disabled{% endif %}>
                     <option value="true" {% if item.value == "true" %}selected{% endif %}>On</option>
                     <option value="false" {% if item.value != "true" %}selected{% endif %}>Off</option>
@@ -178,6 +179,14 @@
                     <option value="{{ p }}" {% if item.value == *p %}selected{% endif %}>{{ p }}</option>
                     {% endfor %}
                 </select>
+                {% else if item.key == "edition_weekday" %}
+                <select id="{{ item.key }}" name="{{ item.key }}" {% if !item.editable_in_ui %}disabled{% endif %}>
+                    {% for (day, label) in [("sun", "Sunday"), ("mon", "Monday"), ("tue", "Tuesday"), ("wed", "Wednesday"), ("thu", "Thursday"), ("fri", "Friday"), ("sat", "Saturday")] %}
+                    <option value="{{ label|lower }}" {% if item.value.starts_with(*day) %}selected{% endif %}>{{ label }}</option>
+                    {% endfor %}
+                </select>
+                {% else if item.key == "edition_time" %}
+                <input id="{{ item.key }}" name="{{ item.key }}" type="time" value="{{ item.value }}" {% if !item.editable_in_ui %}disabled{% endif %}>
                 {% else if item.key == "ai_topic_profile" %}
                 <textarea id="{{ item.key }}" name="{{ item.key }}" rows="4" maxlength="2000" {% if !item.editable_in_ui %}disabled{% endif %}>{{ item.value }}</textarea>
                 {% else if item.key == "ai_base_url" || item.key == "ai_model" %}
@@ -191,6 +200,7 @@
             </div>
             {% endfor %}
         </div>
+        {% endfor %}
         <button class="btn btn-primary" type="submit">Save Database Settings</button>
     </form>
 </div>

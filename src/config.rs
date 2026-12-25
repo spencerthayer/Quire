@@ -3,6 +3,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use chrono::{NaiveTime, Weekday};
 use chrono_tz::Tz;
 use serde::Serialize;
 use url::{Host, Url};
@@ -37,9 +38,9 @@ pub const DEFAULT_FETCH_HISTORY_RETENTION: i64 = 100;
 // Phase 3 Library Defaults
 pub const DEFAULT_ARTICLE_RETENTION_DAYS: u32 = 0; // 0 keeps articles forever
 
-/// A nonsecret AI setting. All of them share one code path, unlike the typed
+/// A nonsecret AI or edition setting. All of them share one code path, unlike the typed
 /// ingestion settings above.
-pub struct AiOption {
+pub struct SettingOption {
     pub key: &'static str,
     pub env_var: &'static str,
     pub label: &'static str,
@@ -47,69 +48,125 @@ pub struct AiOption {
     pub default: &'static str,
 }
 
-pub const AI_OPTIONS: [AiOption; 9] = [
-    AiOption {
+pub const SETTING_OPTIONS: [SettingOption; 17] = [
+    SettingOption {
         key: "ai_enabled",
         env_var: "QUIRE_AI_ENABLED",
         label: "Automatic AI Analysis",
         description: "Analyze new articles automatically. Manual analysis and briefings work either way.",
         default: "false",
     },
-    AiOption {
+    SettingOption {
         key: "ai_provider",
         env_var: "QUIRE_AI_PROVIDER",
         label: "AI Provider",
         description: "ollama, openai (any OpenAI-compatible server), or openrouter.",
         default: "",
     },
-    AiOption {
+    SettingOption {
         key: "ai_base_url",
         env_var: "QUIRE_AI_BASE_URL",
         label: "AI Base URL",
         description: "Leave empty for the provider's default address. Must be set by environment variable when an API key is used.",
         default: "",
     },
-    AiOption {
+    SettingOption {
         key: "ai_model",
         env_var: "QUIRE_AI_MODEL",
         label: "AI Model",
         description: "Model name as the provider lists it.",
         default: "",
     },
-    AiOption {
+    SettingOption {
         key: "ai_topic_profile",
         env_var: "QUIRE_AI_TOPIC_PROFILE",
         label: "Topic Profile",
         description: "What interests you, in plain words, one topic per line. Articles are scored 0 to 100 against it. Changes apply to later analyses. Leave empty to skip scoring.",
         default: "",
     },
-    AiOption {
+    SettingOption {
         key: "ai_input_price",
         env_var: "QUIRE_AI_INPUT_PRICE",
         label: "Input Price (USD per Million Tokens)",
         description: "Required for openai and openrouter; use 0 for a free server. Ollama defaults to 0.",
         default: "",
     },
-    AiOption {
+    SettingOption {
         key: "ai_output_price",
         env_var: "QUIRE_AI_OUTPUT_PRICE",
         label: "Output Price (USD per Million Tokens)",
         description: "Required for openai and openrouter; use 0 for a free server. Ollama defaults to 0.",
         default: "",
     },
-    AiOption {
+    SettingOption {
         key: "ai_daily_budget_usd",
         env_var: "QUIRE_AI_DAILY_BUDGET_USD",
         label: "Daily AI Budget (USD)",
         description: "Requests that could exceed this are not sent. Resets at midnight UTC. 0 allows only free models.",
         default: "1",
     },
-    AiOption {
+    SettingOption {
         key: "ai_monthly_budget_usd",
         env_var: "QUIRE_AI_MONTHLY_BUDGET_USD",
         label: "Monthly AI Budget (USD)",
         description: "Requests that could exceed this are not sent. Resets on the first of the month UTC. 0 allows only free models.",
         default: "10",
+    },
+    SettingOption {
+        key: "edition_daily_enabled",
+        env_var: "QUIRE_EDITION_DAILY_ENABLED",
+        label: "Daily Edition",
+        description: "Build an edition every day. If today's time has already passed, the first one is built right away.",
+        default: "false",
+    },
+    SettingOption {
+        key: "edition_weekly_enabled",
+        env_var: "QUIRE_EDITION_WEEKLY_ENABLED",
+        label: "Weekly Edition",
+        description: "Build an edition once a week, in addition to any daily one.",
+        default: "false",
+    },
+    SettingOption {
+        key: "edition_time",
+        env_var: "QUIRE_EDITION_TIME",
+        label: "Edition Time",
+        description: "In the application timezone. The files can take up to 30 minutes longer if articles are still being processed.",
+        default: "06:00",
+    },
+    SettingOption {
+        key: "edition_weekday",
+        env_var: "QUIRE_EDITION_WEEKDAY",
+        label: "Weekly Edition Day",
+        description: "Day of the weekly edition.",
+        default: "sunday",
+    },
+    SettingOption {
+        key: "edition_max_articles",
+        env_var: "QUIRE_EDITION_MAX_ARTICLES",
+        label: "Max Articles per Edition",
+        description: "1 to 100. The most relevant articles are kept.",
+        default: "20",
+    },
+    SettingOption {
+        key: "edition_max_per_feed",
+        env_var: "QUIRE_EDITION_MAX_PER_FEED",
+        label: "Max Articles per Feed",
+        description: "1 to 100. Keeps one busy feed from filling an edition.",
+        default: "5",
+    },
+    SettingOption {
+        key: "edition_min_relevance",
+        env_var: "QUIRE_EDITION_MIN_RELEVANCE",
+        label: "Minimum Relevance",
+        description: "0 to 100. Leaves out articles that AI scored lower. Articles without a score are kept.",
+        default: "0",
+    },
+    SettingOption {
+        key: "edition_briefing",
+        env_var: "QUIRE_EDITION_BRIEFING",
+        label: "Briefing in Scheduled Editions",
+        description: "Start each scheduled edition with an AI briefing. Needs automatic AI analysis and uses the AI budget.",
+        default: "true",
     },
 ];
 
@@ -250,8 +307,8 @@ pub struct AppConfig {
     pub article_retention_days: u32,
     pub article_retention_days_source: ConfigSource,
 
-    // Phase 4 AI Configuration: the `AI_OPTIONS` that are set in the environment
-    ai_env: HashMap<&'static str, String>,
+    // Phase 4 and 5 Configuration: the `SETTING_OPTIONS` that are set in the environment
+    option_env: HashMap<&'static str, String>,
     pub ai_api_key: Option<SecretString>,
 
     // Reserved Phase 6 Configuration
@@ -491,12 +548,12 @@ impl AppConfig {
                 None => (DEFAULT_ARTICLE_RETENTION_DAYS, ConfigSource::Default),
             };
 
-        let mut ai_env = HashMap::new();
-        for option in &AI_OPTIONS {
+        let mut option_env = HashMap::new();
+        for option in &SETTING_OPTIONS {
             if let Some(raw) = get_non_empty(option.env_var) {
-                let value = validate_ai_option(option, &raw)
+                let value = validate_option(option, &raw)
                     .map_err(|e| AppError::Config(format!("{}: {e}", option.env_var)))?;
-                ai_env.insert(option.key, value);
+                option_env.insert(option.key, value);
             }
         }
 
@@ -545,7 +602,7 @@ impl AppConfig {
             fetch_retry_max_seconds_source,
             article_retention_days,
             article_retention_days_source,
-            ai_env,
+            option_env,
             ai_api_key,
             elevenreader_refresh_token,
         })
@@ -712,24 +769,24 @@ impl AppConfig {
         }
     }
 
-    pub fn is_ai_option_locked(&self, key: &str) -> bool {
-        self.ai_env.contains_key(key)
+    pub fn is_option_locked(&self, key: &str) -> bool {
+        self.option_env.contains_key(key)
     }
 
-    /// Effective value of an [`AI_OPTIONS`] setting and where it came from.
-    pub fn ai_option(
+    /// Effective value of an [`SETTING_OPTIONS`] setting and where it came from.
+    pub fn option_value(
         &self,
         key: &str,
         db_settings: &HashMap<String, String>,
     ) -> (String, ConfigSource) {
-        if let Some(value) = self.ai_env.get(key) {
+        if let Some(value) = self.option_env.get(key) {
             return (value.clone(), ConfigSource::Environment);
         }
-        let Some(option) = AI_OPTIONS.iter().find(|o| o.key == key) else {
+        let Some(option) = SETTING_OPTIONS.iter().find(|o| o.key == key) else {
             return (String::new(), ConfigSource::Default);
         };
         match db_settings.get(key).map(|raw| raw.trim()) {
-            Some(raw) if !raw.is_empty() => match validate_ai_option(option, raw) {
+            Some(raw) if !raw.is_empty() => match validate_option(option, raw) {
                 Ok(value) => (value, ConfigSource::Database),
                 Err(_) => (option.default.to_string(), ConfigSource::Default),
             },
@@ -965,8 +1022,8 @@ impl AppConfig {
                 phase_status: "Active (Phase 3)",
             },
         ];
-        settings.extend(AI_OPTIONS.iter().map(|option| {
-            let (value, source) = self.ai_option(option.key, db_settings);
+        settings.extend(SETTING_OPTIONS.iter().map(|option| {
+            let (value, source) = self.option_value(option.key, db_settings);
             ResolvedSetting {
                 key: option.key,
                 env_var: option.env_var,
@@ -975,7 +1032,11 @@ impl AppConfig {
                 value,
                 source,
                 editable_in_ui: source != ConfigSource::Environment,
-                phase_status: "Active (Phase 4)",
+                phase_status: if option.key.starts_with("ai_") {
+                    "Active (Phase 4)"
+                } else {
+                    "Active (Phase 5)"
+                },
             }
         }));
         settings.extend([
@@ -1020,8 +1081,8 @@ impl AppConfig {
     }
 }
 
-/// Validate one nonempty AI setting and return its normalized form.
-pub fn validate_ai_option(option: &AiOption, raw: &str) -> AppResult<String> {
+/// Validate one nonempty [`SETTING_OPTIONS`] value and return its normalized form.
+pub fn validate_option(option: &SettingOption, raw: &str) -> AppResult<String> {
     let raw = raw.trim();
     let label = option.label;
     let max_chars = |max: usize| {
@@ -1032,8 +1093,32 @@ pub fn validate_ai_option(option: &AiOption, raw: &str) -> AppResult<String> {
         }
         Ok(raw.to_string())
     };
+    let whole_number = |min: u32, max: u32| {
+        raw.parse::<u32>()
+            .ok()
+            .filter(|n| (min..=max).contains(n))
+            .map(|n| n.to_string())
+            .ok_or_else(|| {
+                AppError::Validation(format!(
+                    "{label} must be a whole number between {min} and {max}."
+                ))
+            })
+    };
     match option.key {
-        "ai_enabled" => Ok(parse_bool_setting(raw, label)?.to_string()),
+        "ai_enabled" | "edition_daily_enabled" | "edition_weekly_enabled" | "edition_briefing" => {
+            Ok(parse_bool_setting(raw, label)?.to_string())
+        }
+        "edition_time" => NaiveTime::parse_from_str(raw, "%H:%M")
+            .map(|t| t.format("%H:%M").to_string())
+            .map_err(|_| {
+                AppError::Validation(format!("{label} must be a 24-hour time such as 06:00."))
+            }),
+        "edition_weekday" => raw
+            .parse::<Weekday>()
+            .map(|_| raw.to_ascii_lowercase())
+            .map_err(|_| AppError::Validation(format!("{label} must be a day such as sunday."))),
+        "edition_max_articles" | "edition_max_per_feed" => whole_number(1, 100),
+        "edition_min_relevance" => whole_number(0, 100),
         "ai_provider" => match raw.to_ascii_lowercase() {
             p if ["ollama", "openai", "openrouter"].contains(&p.as_str()) => Ok(p),
             _ => Err(AppError::Validation(format!(

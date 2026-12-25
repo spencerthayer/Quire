@@ -26,7 +26,10 @@ Quire is organized into focused internal modules within one crate:
 * **`src/ai/mod.rs`**: AI settings resolution, the `ai_jobs` queue, analysis and briefing storage, and the spending ledger. It reads stored articles only and is independent of feed fetching.
 * **`src/ai/client.rs`**: One request to Ollama's native `/api/chat` or an OpenAI-compatible `/chat/completions`, with a JSON schema for the reply. No proxies or redirects, a 300 second timeout, and a 4 MiB response limit.
 * **`src/ai/worker.rs`**: The AI worker loop, prompts, and validation of model replies. It runs one request at a time.
-* **`src/editions/mod.rs`**: Edition query access (scheduled EPUB/TXT generation planned for Phase 5).
+* **`src/editions/mod.rs`**: Edition settings, schedule calculation, article selection, and the build queue in the `editions` table.
+* **`src/editions/worker.rs`**: The edition loop. It queues due editions, waits for extraction, analysis, and briefings, and builds one edition at a time.
+* **`src/export/mod.rs`**: Writes a composed publication as EPUB 3 (`epub-builder`) and TXT. It does not access SQLite.
+* **`src/export/markup.rs`**: Rebuilds sanitized article HTML as strict XHTML and plain text.
 * **`src/web/mod.rs`**: Axum router, Askama HTML templates, double-submit cookie CSRF protection, manual fetch and retry handlers, pagination/filtering, and `GET /health`.
 
 ## 3. Ingestion & Extraction Pipeline
@@ -74,7 +77,7 @@ SQLite Article Storage
 Browser Article Library (/articles & /articles/{id})
 ```
 
-## 4. SQLite Schema (`migrations/0001` through `0008`)
+## 4. SQLite Schema (`migrations/0001` through `0009`)
 
 All connections enforce `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL`, `PRAGMA foreign_keys = ON`, and a 10-second busy timeout. Write-then-read transactions that can hit `SQLITE_BUSY` go through `db::with_write_retry` (`BEGIN IMMEDIATE`, three attempts, 250 ms then 1 s, plus or minus 20 percent jitter).
 
@@ -104,7 +107,7 @@ Content and job state are separate:
 | `summary_fallback` | `completed` or `failed` | Summary only |
 | `none` | `failed` | Failed |
 
-`articles.extraction_status` is a legacy column written from those two fields. New code does not decide from it. A future publication step must select `extracted_content_type = 'html'` and must not treat `extraction_status = 'extracted'` as proof of full text.
+`articles.extraction_status` is a legacy column written from those two fields. New code does not decide from it. Edition selection uses `extracted_content_type = 'html'` and must not treat `extraction_status = 'extracted'` as proof of full text.
 
 Article retries use one budget. The article HTTP layer retries only a connection refused or reset, at most twice, with a fixed 1 second delay. Timeouts, HTTP 5xx, HTTP 429, and DNS errors are not retried there. The job layer retries those, up to `max_attempts` (default 3). `next_eligible_at = now + max(15s * 2^attempts, Retry-After)`, capped at 6 hours. That is at most 6 HTTP requests for one article. A 4xx other than 408 or 429, a TLS error, an SSRF block, a response that is too large, an unsupported type, or a readability failure on HTTP 200 is terminal. On a retryable failure, a sanitized summary is stored as `summary_fallback` while the job stays queued.
 
@@ -125,6 +128,9 @@ Durable AI queue with one row per article or briefing. The worker creates rows f
 
 ### `ai_usage`
 One row per model request. The row is inserted with the worst-case cost in the same transaction that checks the budgets, before the request is sent, then corrected with the reported token counts. It is removed when the server rejected the request. After a timeout or crash the worst-case cost stays.
+
+### `editions` and `edition_articles`
+`editions` is also the durable build queue: `draft` (waiting), `generating`, `completed`, or `failed`. A unique index allows one scheduled edition of each kind per local date. `window_start` (exclusive) and `window_end` (inclusive) bound `discovered_at`. A scheduled window starts at the `window_end` of the last completed edition of its kind when that is at most seven periods old, otherwise one period earlier. Claiming an edition and storing its articles with their `position` is one transaction, so retention cannot remove an article during the build. Files are written to `{data_dir}/editions/edition-{id}.epub` and `.txt` under a temporary name and then renamed. A failed write is retried, up to 3 attempts. Startup requeues editions left in `generating`. A failed edition releases its articles. Scheduled editions wait up to 30 minutes for extraction and analysis, and any edition with a briefing waits up to 30 minutes for it. The edition is then built without whatever is missing.
 
 ### `feed_fetch_runs`
 Stores execution history per feed (`trigger_type`, `status`, `started_at`, `completed_at`, `duration_ms`, `http_status`, `entries_seen`, `entries_skipped`, `entries_truncated`, `articles_inserted`, `articles_updated`, `articles_unchanged`, `extraction_queued`, `error_category`, `error_message`). Automatically pruned to the most recent 100 runs per feed on completion.

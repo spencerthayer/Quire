@@ -83,13 +83,13 @@ Integrate local and hosted LLM providers to analyze headlines, score relevance, 
 Combine selected articles and AI briefings into scheduled daily or weekly publications exported as EPUB and TXT.
 
 ### Required Features
-* [ ] Edition composer selecting eligible articles by time window, relevance score, and per-feed volume caps.
-* [ ] Deterministic article ordering within editions persisted in `edition_articles`.
-* [ ] "Quick Skim" table-of-contents generation with in-document section anchors and source links.
-* [ ] Valid EPUB 3 generation using `epub-builder` written to `/data/editions/`.
-* [ ] Clean plain-text (`.txt`) publication export suitable for TTS engines.
-* [ ] Scheduled daily and weekly edition generation plus manual ad-hoc edition builds from the web UI.
-* [ ] Browser download endpoints for generated editions.
+* [x] Edition composer selecting eligible articles by time window, relevance score, and per-feed volume caps.
+* [x] Deterministic article ordering within editions persisted in `edition_articles`.
+* [x] "Quick Skim" table-of-contents generation with in-document section anchors and source links.
+* [x] Valid EPUB 3 generation using `epub-builder` written to `/data/editions/`.
+* [x] Clean plain-text (`.txt`) publication export suitable for TTS engines.
+* [x] Scheduled daily and weekly edition generation plus manual ad-hoc edition builds from the web UI.
+* [x] Browser download endpoints for generated editions.
 
 ### Optional Enhancements
 * [ ] Custom cover image generation for EPUB editions.

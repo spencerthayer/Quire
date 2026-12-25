@@ -31,11 +31,11 @@ Quire is developed in incremental phases (see [`docs/roadmap.md`](docs/roadmap.m
 | Feed tags and source-priority ordering in the article library | **Implemented** | Phase 3 |
 | Configurable article retention and automatic cleanup (off by default) | **Implemented** | Phase 3 |
 | AI classification, relevance scoring, summaries, and briefings with spending limits (Ollama / OpenAI-compatible) | **Implemented** | Phase 4 |
-| Scheduled daily/weekly edition composition and EPUB / TXT export | Planned | Phase 5 |
+| Daily, weekly, and on-demand editions with EPUB 3 and TXT downloads | **Implemented** | Phase 5 |
 | Automated ElevenReader publication delivery | Planned | Phase 6 |
 | Multi-profile schedules, per-source rules, and advanced automation | Planned | Phase 7 |
 
-> **Note on Current Scope**: Phases 1 to 4 are complete. Quire can classify, score, and summarize articles with a local or hosted model, write briefings, search the article library, tag and prioritize feeds, delete old articles after a configurable number of days, subscribe to RSS/Atom feeds, poll them automatically or manually, deduplicate entries across feeds, extract and sanitize full article content (with summary fallback), and display articles and fetch diagnostics in the browser. EPUB/TXT edition generation (Phase 5) and ElevenReader delivery (Phase 6) are not yet active.
+> **Note on Current Scope**: Phases 1 to 5 are complete. Quire can build EPUB and TXT editions on a schedule or on demand, classify, score, and summarize articles with a local or hosted model, write briefings, search the article library, tag and prioritize feeds, delete old articles after a configurable number of days, subscribe to RSS/Atom feeds, poll them automatically or manually, deduplicate entries across feeds, extract and sanitize full article content (with summary fallback), and display articles and fetch diagnostics in the browser. ElevenReader delivery (Phase 6) is not yet active.
 
 > **Note on ElevenReader Integration**: ElevenReader does not currently publish an official public REST API for third-party document uploads. Quire's planned Phase 6 integration will rely on an experimental, undocumented Firebase token refresh and upload workflow unless an official ElevenLabs/ElevenReader API becomes available.
 
@@ -76,6 +76,18 @@ AI is off until it is configured. Set the provider, model, and (for hosted provi
 
 ---
 
+## Editions
+
+An edition collects articles into one EPUB and one plain-text file for reading or listening. Build one at any time on `/editions`, or turn on daily and weekly editions on `/settings`.
+
+* **Selection**: Only articles with full text are used. Articles that AI scored below the minimum relevance are left out, and articles without a score are kept. Each feed and each edition has a maximum number of articles.
+* **Order**: Highest relevance first (articles without a score count as 50), then feed priority, then newest.
+* **Contents**: A "Quick Skim" list of all articles with links and AI summaries, an optional AI briefing, then the articles. The TXT file contains no web addresses, so it can be read aloud.
+* **Schedule**: Each scheduled edition covers the time since the last finished one of its kind. If Quire was off at the scheduled time, it builds the edition when it starts again. It waits up to 30 minutes for articles that are still being extracted or analyzed.
+* **Storage**: Files are kept in `/data/editions`. Quire never deletes editions, and the retention policy keeps the articles in them.
+
+---
+
 ## Configuration Reference
 
 Configuration is resolved in strict priority order: **Environment variables (`QUIRE_*`)** > **SQLite `settings` table (`/settings` UI)** > **Compiled defaults**.
@@ -112,6 +124,14 @@ Configuration is resolved in strict priority order: **Environment variables (`QU
 | `QUIRE_AI_OUTPUT_PRICE` | *(empty)*; `0` for Ollama | Active (Phase 4) | US dollars per million output tokens |
 | `QUIRE_AI_DAILY_BUDGET_USD` | `1` | Active (Phase 4) | Daily spending limit (UTC); `0` allows only free models |
 | `QUIRE_AI_MONTHLY_BUDGET_USD` | `10` | Active (Phase 4) | Monthly spending limit (UTC); `0` allows only free models |
+| `QUIRE_EDITION_DAILY_ENABLED` | `false` | Active (Phase 5) | Build an edition every day |
+| `QUIRE_EDITION_WEEKLY_ENABLED` | `false` | Active (Phase 5) | Build an edition once a week |
+| `QUIRE_EDITION_TIME` | `06:00` | Active (Phase 5) | 24-hour build time in the application timezone |
+| `QUIRE_EDITION_WEEKDAY` | `sunday` | Active (Phase 5) | Day of the weekly edition |
+| `QUIRE_EDITION_MAX_ARTICLES` | `20` | Active (Phase 5) | Maximum articles in an edition (`1..=100`) |
+| `QUIRE_EDITION_MAX_PER_FEED` | `5` | Active (Phase 5) | Maximum articles from one feed (`1..=100`) |
+| `QUIRE_EDITION_MIN_RELEVANCE` | `0` | Active (Phase 5) | Leave out articles that AI scored lower (`0..=100`) |
+| `QUIRE_EDITION_BRIEFING` | `true` | Active (Phase 5) | Start scheduled editions with an AI briefing when `QUIRE_AI_ENABLED` is on |
 | `QUIRE_ELEVENREADER_REFRESH_TOKEN` | *(empty)* | Reserved (Phase 6) | Secret Firebase refresh token (environment only; never displayed) |
 
 ---
@@ -177,7 +197,7 @@ volumes:
   quire_data:
 ```
 
-All SQLite database files (`/data/quire.db`, `/data/quire.db-wal`, `/data/quire.db-shm`) persist in the `quire_data` volume across container restarts and recreations. Back up `/data/quire.db` periodically using standard SQLite backup tools or volume snapshots.
+All SQLite database files (`/data/quire.db`, `/data/quire.db-wal`, `/data/quire.db-shm`) and generated editions (`/data/editions`) persist in the `quire_data` volume across container restarts and recreations. Back up `/data/quire.db` periodically using standard SQLite backup tools or volume snapshots.
 
 ---
 

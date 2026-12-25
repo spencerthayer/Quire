@@ -4,5 +4,6 @@ pub mod config;
 pub mod db;
 pub mod editions;
 pub mod error;
+pub mod export;
 pub mod feeds;
 pub mod web;

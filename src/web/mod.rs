@@ -19,13 +19,13 @@ use crate::articles::{
     self, ArticleDetail, ArticleFeedSourceRow, ArticleFilter, ArticleSummaryRow,
 };
 use crate::config::{
-    AI_OPTIONS, AppConfig, ConfigSource, ResolvedSetting, format_timestamp_for_tz,
-    parse_bool_setting, validate_ai_option, validate_concurrency, validate_fetch_interval_minutes,
-    validate_max_attempts, validate_max_entries, validate_max_response_bytes,
+    AppConfig, ConfigSource, ResolvedSetting, SETTING_OPTIONS, format_timestamp_for_tz,
+    parse_bool_setting, validate_concurrency, validate_fetch_interval_minutes,
+    validate_max_attempts, validate_max_entries, validate_max_response_bytes, validate_option,
     validate_retention_days, validate_timeout_seconds, validate_timezone,
 };
 use crate::db::{self, DashboardCounts, DbHealth};
-use crate::editions::{self, EditionRow};
+use crate::editions::{self, EditionRow, EditionSettings};
 use crate::error::{AppError, AppResult};
 use crate::feeds::scheduler::{IngestionCoordinator, ManualTriggerOutcome};
 use crate::feeds::validation::HostResolver;
@@ -90,7 +90,8 @@ pub fn create_router(state: AppState) -> Router {
             "/briefings",
             get(briefings_page).post(create_briefing_handler),
         )
-        .route("/editions", get(editions_page))
+        .route("/editions", get(editions_page).post(create_edition_handler))
+        .route("/editions/{id}/{format}", get(download_edition_handler))
         .route(
             "/settings",
             get(settings_page).post(update_settings_handler),
@@ -1108,16 +1109,101 @@ struct EditionsTemplate {
     app_version: &'static str,
     active_nav: &'static str,
     editions: Vec<EditionRow>,
+    schedule: String,
+    ai_ready: bool,
+    csrf_token: String,
+    flash_message: Option<String>,
 }
 
-async fn editions_page(State(state): State<AppState>) -> AppResult<Response> {
-    let editions = editions::list_editions(&state.db, 50).await?;
+async fn editions_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<FlashQuery>,
+) -> AppResult<Response> {
+    let (csrf_token, set_cookie) = ensure_csrf_token(&headers);
+    let db_settings = db::get_all_settings(&state.db).await?;
+    let settings = EditionSettings::resolve(&state.config, &db_settings);
+    let time = settings.time.format("%H:%M");
+    let day = settings.weekday;
+    let schedule = match (settings.daily, settings.weekly) {
+        (true, true) => format!("Built daily at {time}, and weekly on {day} at {time}."),
+        (true, false) => format!("Built daily at {time}."),
+        (false, true) => format!("Built weekly on {day} at {time}."),
+        (false, false) => "No schedule is set.".to_string(),
+    };
     let tpl = EditionsTemplate {
         app_version: APP_VERSION,
         active_nav: "editions",
-        editions,
+        editions: editions::list_editions(&state.db, 50).await?,
+        schedule,
+        ai_ready: AiSettings::resolve(&state.config, &db_settings)
+            .endpoint
+            .is_ok(),
+        csrf_token,
+        flash_message: map_flash_code(query.msg.as_deref()),
     };
-    render_html(tpl, None)
+    render_html(tpl, set_cookie)
+}
+
+#[derive(Debug, Deserialize)]
+struct EditionFormPayload {
+    csrf_token: String,
+    days: u32,
+    #[serde(default)]
+    include_briefing: bool,
+}
+
+async fn create_edition_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<EditionFormPayload>,
+) -> AppResult<Response> {
+    verify_csrf(&headers, &form.csrf_token)?;
+    if !(1..=31).contains(&form.days) {
+        return Err(AppError::Validation(
+            "Edition period must be between 1 and 31 days.".to_string(),
+        ));
+    }
+    let db_settings = db::get_all_settings(&state.db).await?;
+    let settings = EditionSettings::resolve(&state.config, &db_settings);
+    editions::enqueue_manual_edition(&state.db, &settings, form.days, form.include_briefing)
+        .await?;
+    state.coordinator.notify_workers();
+    Ok(Redirect::to("/editions?msg=edition_queued").into_response())
+}
+
+async fn download_edition_handler(
+    State(state): State<AppState>,
+    Path((id, format)): Path<(i64, String)>,
+) -> AppResult<Response> {
+    let content_type = match format.as_str() {
+        "epub" => "application/epub+zip",
+        "txt" => "text/plain; charset=utf-8",
+        _ => return Err(AppError::NotFound("Unknown edition format.".to_string())),
+    };
+    let edition = editions::get_edition(&state.db, id).await?;
+    if edition.output_file_path.is_none() {
+        return Err(AppError::NotFound(
+            "This edition has not been built.".to_string(),
+        ));
+    }
+    let path = editions::edition_file(&state.config.data_dir, id, &format);
+    let bytes = tokio::fs::read(&path).await.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            AppError::NotFound("The edition file is missing from the data directory.".to_string())
+        } else {
+            AppError::Internal(err.into())
+        }
+    })?;
+    let disposition = format!("attachment; filename=\"{}\"", edition.file_name(&format));
+    Ok((
+        [
+            (header::CONTENT_TYPE, content_type.to_string()),
+            (header::CONTENT_DISPOSITION, disposition),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 #[derive(Template)]
@@ -1153,7 +1239,7 @@ struct SettingsTemplate {
     fetch_max_attempts_locked: bool,
     form_article_retention_days: String,
     article_retention_days_locked: bool,
-    ai_settings: Vec<ResolvedSetting>,
+    option_groups: [(&'static str, &'static str, Vec<ResolvedSetting>); 2],
 }
 
 async fn settings_page(
@@ -1197,7 +1283,7 @@ pub struct SettingsFormPayload {
     pub fetch_max_attempts: Option<String>,
     #[serde(default)]
     pub article_retention_days: Option<String>,
-    /// Remaining fields; only the keys in `AI_OPTIONS` are read.
+    /// Remaining fields; only the keys in `SETTING_OPTIONS` are read.
     #[serde(flatten)]
     pub other: HashMap<String, String>,
 }
@@ -1487,11 +1573,11 @@ async fn update_settings_handler(
         }
     }
 
-    for option in &AI_OPTIONS {
+    for option in &SETTING_OPTIONS {
         let Some(raw) = form.other.get(option.key) else {
             continue;
         };
-        if state.config.is_ai_option_locked(option.key) {
+        if state.config.is_option_locked(option.key) {
             return render_settings_error(
                 &state,
                 form.csrf_token,
@@ -1503,7 +1589,7 @@ async fn update_settings_handler(
             updates.push((option.key, String::new()));
             continue;
         }
-        match validate_ai_option(option, raw) {
+        match validate_option(option, raw) {
             Ok(value) => updates.push((option.key, value)),
             Err(AppError::Validation(err)) => {
                 return render_settings_error(&state, form.csrf_token, err).await;
@@ -1553,6 +1639,14 @@ fn build_settings_template(
             .unwrap_or_default()
     };
 
+    let options = |prefix: &str| -> Vec<ResolvedSetting> {
+        resolved
+            .iter()
+            .filter(|s| s.key.starts_with(prefix) && SETTING_OPTIONS.iter().any(|o| o.key == s.key))
+            .cloned()
+            .collect()
+    };
+
     SettingsTemplate {
         app_version: APP_VERSION,
         active_nav: "settings",
@@ -1585,11 +1679,18 @@ fn build_settings_template(
         form_article_retention_days: find_val("article_retention_days"),
         article_retention_days_locked: config.article_retention_days_source
             == ConfigSource::Environment,
-        ai_settings: resolved
-            .iter()
-            .filter(|s| AI_OPTIONS.iter().any(|o| o.key == s.key))
-            .cloned()
-            .collect(),
+        option_groups: [
+            (
+                "AI Analysis",
+                "Article text is sent to the configured server. The API key can only be set with QUIRE_AI_API_KEY.",
+                options("ai_"),
+            ),
+            (
+                "Editions",
+                "Editions contain full-text articles only. Summary-only articles are left out.",
+                options("edition_"),
+            ),
+        ],
         settings: resolved,
         csrf_token,
         flash_message,
@@ -1618,6 +1719,9 @@ fn map_flash_code(code: Option<&str>) -> Option<String> {
         Some("analysis_already_running") => Some("AI analysis is already in progress.".to_string()),
         Some("briefing_queued") => {
             Some("Briefing queued. Refresh this page in a minute.".to_string())
+        }
+        Some("edition_queued") => {
+            Some("Edition queued. Refresh this page in a moment.".to_string())
         }
         Some("settings_saved") => Some("Database settings saved.".to_string()),
         _ => None,

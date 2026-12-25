@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::{FromRow, SqlitePool};
+use sqlx::{FromRow, Sqlite, SqlitePool, Transaction};
 use url::Url;
 
 use crate::articles::generate_claim_token;
@@ -98,7 +98,7 @@ impl AiSettings {
     }
 
     pub fn resolve(config: &AppConfig, db_settings: &HashMap<String, String>) -> Self {
-        let value = |key: &str| config.ai_option(key, db_settings).0;
+        let value = |key: &str| config.option_value(key, db_settings).0;
         let number = |key: &str| value(key).parse::<f64>().ok();
         Self {
             auto_enabled: value("ai_enabled") == "true",
@@ -115,7 +115,7 @@ fn resolve_endpoint(
     config: &AppConfig,
     db_settings: &HashMap<String, String>,
 ) -> Result<AiEndpoint, String> {
-    let value = |key: &str| config.ai_option(key, db_settings).0;
+    let value = |key: &str| config.option_value(key, db_settings).0;
     let provider = AiProvider::parse(&value("ai_provider"))
         .ok_or("AI is not configured. Choose an AI provider in Settings.")?;
     let model = value("ai_model");
@@ -123,7 +123,7 @@ fn resolve_endpoint(
         return Err("Set the AI model in Settings.".to_string());
     }
 
-    let (configured_url, url_source) = config.ai_option("ai_base_url", db_settings);
+    let (configured_url, url_source) = config.option_value("ai_base_url", db_settings);
     let base_url = if configured_url.is_empty() {
         provider.default_base_url()
     } else {
@@ -432,20 +432,25 @@ pub async fn enqueue_article_analysis(pool: &SqlitePool, article_id: i64) -> App
 
 pub async fn enqueue_briefing(pool: &SqlitePool, window_hours: u32) -> AppResult<i64> {
     with_write_retry(pool, |tx| {
-        Box::pin(async move {
-            let id = sqlx::query("INSERT INTO ai_briefings (window_hours) VALUES (?)")
-                .bind(window_hours)
-                .execute(&mut **tx)
-                .await?
-                .last_insert_rowid();
-            sqlx::query("INSERT INTO ai_jobs (briefing_id, trigger_type) VALUES (?, 'manual')")
-                .bind(id)
-                .execute(&mut **tx)
-                .await?;
-            Ok(id)
-        })
+        Box::pin(enqueue_briefing_in_tx(tx, window_hours))
     })
     .await
+}
+
+pub async fn enqueue_briefing_in_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    window_hours: u32,
+) -> AppResult<i64> {
+    let id = sqlx::query("INSERT INTO ai_briefings (window_hours) VALUES (?)")
+        .bind(window_hours)
+        .execute(&mut **tx)
+        .await?
+        .last_insert_rowid();
+    sqlx::query("INSERT INTO ai_jobs (briefing_id, trigger_type) VALUES (?, 'manual')")
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(id)
 }
 
 const COMPLETE_JOB_SQL: &str = "
