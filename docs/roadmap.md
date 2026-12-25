@@ -50,8 +50,8 @@ Implement automated and manual feed fetching, article discovery, full-text reada
 Build rich article search, categorization, tags, and retention management in the web interface.
 
 ### Required Features
-* [ ] Full-text search across article titles, authors, and extracted content (SQLite FTS5).
-* [ ] Feed categories/tags and source priority weighting.
+* [x] Full-text search across article titles, authors, and extracted content (SQLite FTS5).
+* [x] Feed tags and source priority ordering in the article library.
 * [ ] Configurable article retention and cleanup policies to bound disk usage.
 
 ### Optional Enhancements

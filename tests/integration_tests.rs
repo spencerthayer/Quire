@@ -777,18 +777,24 @@ async fn test_deduplication_guid_changes_and_cross_feed_safe_deletion() {
         NewFeedInput {
             name: "Feed A".to_string(),
             feed_url: "https://example.com/feed-a.xml".to_string(),
+            tags: "technology, rust".to_string(),
+            source_priority: 10,
             enabled: true,
             ..Default::default()
         },
     )
     .await
     .unwrap();
+    assert_eq!(feed_a.tags, "technology, rust");
+    assert_eq!(feed_a.source_priority, 10);
 
     let feed_b = feeds::create_feed(
         &state.db,
         NewFeedInput {
             name: "Feed B".to_string(),
             feed_url: "https://example.org/feed-b.xml".to_string(),
+            tags: "science".to_string(),
+            source_priority: 100,
             enabled: true,
             ..Default::default()
         },
@@ -858,6 +864,17 @@ async fn test_deduplication_guid_changes_and_cross_feed_safe_deletion() {
 
     let all_articles = articles::list_recent_articles(&state.db, 50).await.unwrap();
     assert_eq!(all_articles.len(), 2);
+    let prioritized = articles::query_articles_paginated(
+        &state.db,
+        &ArticleFilter {
+            page: 1,
+            page_size: 25,
+            ..ArticleFilter::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(prioritized.items[0].title, "Shared Story");
 
     let story1 = all_articles
         .iter()
@@ -1256,12 +1273,46 @@ async fn test_end_to_end_feed_create_and_extraction() {
             extraction_status: None,
             published_date: None,
             discovered_date: None,
+            search: None,
             page: 1,
             page_size: 25,
         },
     )
     .await
     .unwrap();
+
+    let content_matches = articles::query_articles_paginated(
+        &ready.state.db,
+        &ArticleFilter {
+            search: Some("dom_smoothie".to_string()),
+            page: 1,
+            page_size: 25,
+            ..ArticleFilter::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(content_matches.total_count, 1);
+    assert_eq!(
+        content_matches.items[0].title,
+        "Building Reliable Rust Ingestion Pipelines"
+    );
+    let author_matches = articles::query_articles_paginated(
+        &ready.state.db,
+        &ArticleFilter {
+            search: Some("Spencer".to_string()),
+            page: 1,
+            page_size: 25,
+            ..ArticleFilter::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(author_matches.total_count, 1);
+    assert_eq!(
+        author_matches.items[0].title,
+        "Building Reliable Rust Ingestion Pipelines"
+    );
     assert_eq!(paged.total_count, 2);
 
     let full_art = paged
@@ -1290,6 +1341,7 @@ async fn test_end_to_end_article_and_feed_pages() {
             extraction_status: None,
             published_date: None,
             discovered_date: None,
+            search: None,
             page: 1,
             page_size: 25,
         },
@@ -1326,6 +1378,31 @@ async fn test_end_to_end_article_and_feed_pages() {
     .unwrap();
     assert!(detail_html.contains("extracted by dom_smoothie from the local fixture server"));
     assert!(!detail_html.contains("untrusted script removed"));
+
+    let search_resp = ready
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/articles?search=dom_smoothie")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(search_resp.status(), StatusCode::OK);
+    let search_html = String::from_utf8(
+        search_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(search_html.contains("Building Reliable Rust Ingestion Pipelines"));
+    assert!(search_html.contains("value=\"dom_smoothie\""));
 
     let feed_detail_resp = ready
         .app
@@ -1366,6 +1443,7 @@ async fn test_end_to_end_article_and_feed_pages() {
             feed_id: None,
             extraction_status: None,
             published_date: None,
+            search: None,
             discovered_date: None,
             page: 1,
             page_size: 25,

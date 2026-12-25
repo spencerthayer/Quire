@@ -56,6 +56,14 @@
                 <input id="description" name="description" type="text" maxlength="1000" placeholder="Technology news and analysis" value="{{ form_description }}">
             </div>
             <div class="form-group">
+                <label for="tags">Tags (comma-separated)</label>
+                <input id="tags" name="tags" type="text" maxlength="500" placeholder="technology, rust" value="{{ form_tags }}">
+            </div>
+            <div class="form-group">
+                <label for="source_priority">Source Priority (0-100)</label>
+                <input id="source_priority" name="source_priority" type="number" min="0" max="100" value="{{ form_source_priority }}">
+            </div>
+            <div class="form-group">
                 <label for="fetch_interval_minutes">Fetch Interval Override (min, optional)</label>
                 <input id="fetch_interval_minutes" name="fetch_interval_minutes" type="number" min="5" max="10080" placeholder="Default ({{ default_interval_minutes }} min)" value="{{ form_fetch_interval }}">
             </div>
@@ -107,6 +115,7 @@
                         <div class="form-help">{{ desc }}</div>
                         {% when None %}
                         {% endmatch %}
+                        <div class="form-help">Tags: {{ item.feed.tags }} · Priority: {{ item.feed.source_priority }}</div>
                     </td>
                     <td>
                         {% if item.feed.enabled %}

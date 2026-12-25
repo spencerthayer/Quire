@@ -181,8 +181,17 @@ pub struct ArticleFilter {
     pub extraction_status: Option<String>,
     pub published_date: Option<String>,
     pub discovered_date: Option<String>,
+    pub search: Option<String>,
     pub page: usize,
     pub page_size: usize,
+}
+
+fn fts_query(search: &str) -> Option<String> {
+    let terms: Vec<String> = search
+        .split_whitespace()
+        .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+        .collect();
+    (!terms.is_empty()).then(|| terms.join(" AND "))
 }
 
 #[derive(Debug, Clone)]
@@ -1197,6 +1206,7 @@ pub async fn query_articles_paginated(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let search = filter.search.as_deref().and_then(fts_query);
 
     let count_sql = format!(
         "SELECT COUNT(*)
@@ -1207,7 +1217,11 @@ pub async fn query_articles_paginated(
                 ))
            AND (?2 IS NULL OR ({LOGICAL_STATUS_SQL}) = ?2)
            AND (?3 IS NULL OR substr(a.published_at, 1, 10) = ?3)
-           AND (?4 IS NULL OR substr(a.discovered_at, 1, 10) = ?4)"
+           AND (?4 IS NULL OR substr(a.discovered_at, 1, 10) = ?4)
+           AND (?5 IS NULL OR EXISTS (
+                    SELECT 1 FROM article_search s
+                    WHERE s.rowid = a.id AND article_search MATCH ?5
+                ))"
     );
 
     let (total_count,): (i64,) = sqlx::query_as(&count_sql)
@@ -1215,9 +1229,9 @@ pub async fn query_articles_paginated(
         .bind(status_filter)
         .bind(pub_date)
         .bind(disc_date)
+        .bind(search.as_deref())
         .fetch_one(pool)
         .await?;
-
     let items_sql = format!(
         "SELECT
             a.id,
@@ -1244,8 +1258,18 @@ pub async fn query_articles_paginated(
            AND (?2 IS NULL OR ({LOGICAL_STATUS_SQL}) = ?2)
            AND (?3 IS NULL OR substr(a.published_at, 1, 10) = ?3)
            AND (?4 IS NULL OR substr(a.discovered_at, 1, 10) = ?4)
-         ORDER BY COALESCE(a.published_at, a.discovered_at) DESC, a.id DESC
-         LIMIT ?5 OFFSET ?6"
+           AND (?5 IS NULL OR EXISTS (
+                    SELECT 1 FROM article_search s
+                    WHERE s.rowid = a.id AND article_search MATCH ?5
+                ))
+         ORDER BY COALESCE((
+                    SELECT MAX(f2.source_priority)
+                    FROM article_feed_sources afs2
+                    INNER JOIN feeds f2 ON f2.id = afs2.feed_id
+                    WHERE afs2.article_id = a.id
+                ), 0) DESC,
+                  COALESCE(a.published_at, a.discovered_at) DESC, a.id DESC
+         LIMIT ?6 OFFSET ?7"
     );
 
     let items = sqlx::query_as::<_, ArticleSummaryRow>(&items_sql)
@@ -1253,6 +1277,7 @@ pub async fn query_articles_paginated(
         .bind(status_filter)
         .bind(pub_date)
         .bind(disc_date)
+        .bind(search.as_deref())
         .bind(page_size as i64)
         .bind(offset)
         .fetch_all(pool)

@@ -27,13 +27,15 @@ Quire is developed in incremental phases (see [`docs/roadmap.md`](docs/roadmap.m
 | Persistent SQLite extraction queue (`article_extraction_jobs`) & crash recovery | **Implemented** | Phase 2 |
 | Full-text readability extraction (`dom_smoothie`), HTML sanitization & summary fallback | **Implemented** | Phase 2 |
 | Background feed scheduler, manual "Fetch Now", fetch history & article reader UI | **Implemented** | Phase 2 |
-| Article library full-text search (FTS5), categories, and retention policies | Planned | Phase 3 |
+| Article library full-text search across titles, authors, and extracted content (FTS5) | **Implemented** | Phase 3 |
+| Feed tags and source-priority ordering in the article library | **Implemented** | Phase 3 |
+| Configurable article retention and cleanup policies | Planned | Phase 3 |
 | AI relevance scoring, classification, and editorial briefings (Ollama / OpenAI) | Planned | Phase 4 |
 | Scheduled daily/weekly edition composition and EPUB / TXT export | Planned | Phase 5 |
 | Automated ElevenReader publication delivery | Planned | Phase 6 |
 | Multi-profile schedules, per-source rules, and advanced automation | Planned | Phase 7 |
 
-> **Note on Current Scope**: Phase 1 and Phase 2 are complete. Quire can subscribe to RSS/Atom feeds, poll them automatically or manually, deduplicate entries across feeds, extract and sanitize full article content (with summary fallback), and display articles and fetch diagnostics in the browser. AI summarization (Phase 4), EPUB/TXT edition generation (Phase 5), and ElevenReader delivery (Phase 6) are not yet active.
+> **Note on Current Scope**: Phases 1 and 2 are complete. Phase 3 article search, feed tags, and source-priority ordering are implemented. Article retention policies remain planned. Quire can subscribe to RSS/Atom feeds, poll them automatically or manually, deduplicate entries across feeds, extract and sanitize full article content (with summary fallback), and display articles and fetch diagnostics in the browser. AI summarization (Phase 4), EPUB/TXT edition generation (Phase 5), and ElevenReader delivery (Phase 6) are not yet active.
 
 > **Note on ElevenReader Integration**: ElevenReader does not currently publish an official public REST API for third-party document uploads. Quire's planned Phase 6 integration will rely on an experimental, undocumented Firebase token refresh and upload workflow unless an official ElevenLabs/ElevenReader API becomes available.
 

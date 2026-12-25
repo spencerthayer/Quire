@@ -24,6 +24,8 @@ pub struct Feed {
     pub feed_url: String,
     pub website_url: Option<String>,
     pub description: Option<String>,
+    pub tags: String,
+    pub source_priority: i64,
     pub enabled: bool,
     pub created_at: String,
     pub updated_at: String,
@@ -77,6 +79,8 @@ pub struct NewFeedInput {
     pub feed_url: String,
     pub website_url: Option<String>,
     pub description: Option<String>,
+    pub tags: String,
+    pub source_priority: i64,
     pub enabled: bool,
     pub fetch_interval_minutes: Option<i64>,
     pub max_entries_override: Option<i64>,
@@ -88,6 +92,8 @@ pub struct UpdateFeedInput {
     pub feed_url: String,
     pub website_url: Option<String>,
     pub description: Option<String>,
+    pub tags: String,
+    pub source_priority: i64,
     pub enabled: bool,
     pub fetch_interval_minutes: Option<i64>,
     pub max_entries_override: Option<i64>,
@@ -100,6 +106,8 @@ const FEED_SELECT_SQL: &str = "
         f.feed_url,
         f.website_url,
         f.description,
+        f.tags,
+        f.source_priority,
         f.enabled,
         f.created_at,
         f.updated_at,
@@ -162,6 +170,29 @@ fn normalize_optional_description(desc: Option<&str>) -> AppResult<Option<String
     Ok(Some(trimmed.to_string()))
 }
 
+fn normalize_tags(tags: &str) -> AppResult<String> {
+    if tags.chars().count() > 500 {
+        return Err(AppError::Validation(
+            "Feed tags must not exceed 500 characters.".to_string(),
+        ));
+    }
+    Ok(tags
+        .split(',')
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+        .collect::<Vec<_>>()
+        .join(", "))
+}
+
+fn validate_source_priority(priority: i64) -> AppResult<i64> {
+    if !(0..=100).contains(&priority) {
+        return Err(AppError::Validation(
+            "Source priority must be between 0 and 100.".to_string(),
+        ));
+    }
+    Ok(priority)
+}
+
 fn normalize_optional_website_url(url: Option<&str>) -> AppResult<Option<String>> {
     let Some(raw) = url else {
         return Ok(None);
@@ -220,6 +251,8 @@ pub async fn create_feed(pool: &SqlitePool, input: NewFeedInput) -> AppResult<Fe
     let feed_url = validate_http_url(&input.feed_url, "Feed URL")?;
     let website_url = normalize_optional_website_url(input.website_url.as_deref())?;
     let description = normalize_optional_description(input.description.as_deref())?;
+    let tags = normalize_tags(&input.tags)?;
+    let source_priority = validate_source_priority(input.source_priority)?;
     let fetch_interval_minutes = validate_optional_interval(input.fetch_interval_minutes)?;
     let max_entries_override = validate_optional_max_entries(input.max_entries_override)?;
     let enabled_int: i64 = if input.enabled { 1 } else { 0 };
@@ -236,17 +269,21 @@ pub async fn create_feed(pool: &SqlitePool, input: NewFeedInput) -> AppResult<Fe
             feed_url,
             website_url,
             description,
+            tags,
+            source_priority,
             enabled,
             fetch_interval_minutes,
             max_entries_override,
             next_scheduled_fetch_at
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&name)
     .bind(&feed_url)
     .bind(&website_url)
     .bind(&description)
+    .bind(&tags)
+    .bind(source_priority)
     .bind(enabled_int)
     .bind(fetch_interval_minutes)
     .bind(max_entries_override)
@@ -275,6 +312,8 @@ pub async fn update_feed(pool: &SqlitePool, id: i64, input: UpdateFeedInput) -> 
     let feed_url = validate_http_url(&input.feed_url, "Feed URL")?;
     let website_url = normalize_optional_website_url(input.website_url.as_deref())?;
     let description = normalize_optional_description(input.description.as_deref())?;
+    let tags = normalize_tags(&input.tags)?;
+    let source_priority = validate_source_priority(input.source_priority)?;
     let fetch_interval_minutes = validate_optional_interval(input.fetch_interval_minutes)?;
     let max_entries_override = validate_optional_max_entries(input.max_entries_override)?;
     let enabled_int: i64 = if input.enabled { 1 } else { 0 };
@@ -316,6 +355,8 @@ pub async fn update_feed(pool: &SqlitePool, id: i64, input: UpdateFeedInput) -> 
              feed_url = ?,
              website_url = ?,
              description = ?,
+             tags = ?,
+             source_priority = ?,
              enabled = ?,
              fetch_interval_minutes = ?,
              max_entries_override = ?,
@@ -327,6 +368,8 @@ pub async fn update_feed(pool: &SqlitePool, id: i64, input: UpdateFeedInput) -> 
     .bind(&feed_url)
     .bind(&website_url)
     .bind(&description)
+    .bind(&tags)
+    .bind(source_priority)
     .bind(enabled_int)
     .bind(fetch_interval_minutes)
     .bind(max_entries_override)

@@ -239,6 +239,8 @@ struct FeedsTemplate {
     form_feed_url: String,
     form_website_url: String,
     form_description: String,
+    form_tags: String,
+    form_source_priority: String,
     form_fetch_interval: String,
     form_max_entries: String,
     form_enabled: bool,
@@ -303,6 +305,8 @@ async fn feeds_page(
         form_feed_url: String::new(),
         form_website_url: String::new(),
         form_description: String::new(),
+        form_tags: String::new(),
+        form_source_priority: "0".to_string(),
         form_fetch_interval: String::new(),
         form_max_entries: String::new(),
         form_enabled: true,
@@ -319,6 +323,10 @@ pub struct FeedFormPayload {
     pub website_url: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub tags: String,
+    #[serde(default)]
+    pub source_priority: String,
     #[serde(default)]
     pub fetch_interval_minutes: String,
     #[serde(default)]
@@ -350,21 +358,24 @@ async fn create_feed_handler(
     let interval_res = parse_optional_i64_field(&form.fetch_interval_minutes, "Fetch interval");
     let max_entries_res =
         parse_optional_i64_field(&form.max_entries_override, "Max entries override");
+    let priority_res = parse_optional_i64_field(&form.source_priority, "Source priority");
 
-    let create_outcome = match (interval_res, max_entries_res) {
-        (Ok(fetch_interval_minutes), Ok(max_entries_override)) => {
+    let create_outcome = match (interval_res, max_entries_res, priority_res) {
+        (Ok(fetch_interval_minutes), Ok(max_entries_override), Ok(source_priority)) => {
             let input = NewFeedInput {
                 name: form.name.clone(),
                 feed_url: form.feed_url.clone(),
                 website_url: Some(form.website_url.clone()),
                 description: Some(form.description.clone()),
+                tags: form.tags.clone(),
+                source_priority: source_priority.unwrap_or(0),
                 enabled,
                 fetch_interval_minutes,
                 max_entries_override,
             };
             feeds::create_feed(&state.db, input).await
         }
-        (Err(e), _) | (_, Err(e)) => Err(e),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
     };
 
     match create_outcome {
@@ -390,6 +401,8 @@ async fn create_feed_handler(
                 form_feed_url: form.feed_url,
                 form_website_url: form.website_url,
                 form_description: form.description,
+                form_tags: form.tags,
+                form_source_priority: form.source_priority,
                 form_fetch_interval: form.fetch_interval_minutes,
                 form_max_entries: form.max_entries_override,
                 form_enabled: enabled,
@@ -512,6 +525,8 @@ struct FeedEditTemplate {
     form_feed_url: String,
     form_website_url: String,
     form_description: String,
+    form_tags: String,
+    form_source_priority: String,
     form_fetch_interval: String,
     form_max_entries: String,
     form_enabled: bool,
@@ -533,6 +548,8 @@ async fn edit_feed_page(
         form_feed_url: feed.feed_url.clone(),
         form_website_url: feed.website_url.clone().unwrap_or_default(),
         form_description: feed.description.clone().unwrap_or_default(),
+        form_tags: feed.tags.clone(),
+        form_source_priority: feed.source_priority.to_string(),
         form_fetch_interval: feed
             .fetch_interval_minutes
             .map(|v| v.to_string())
@@ -563,21 +580,24 @@ async fn update_feed_handler(
     let interval_res = parse_optional_i64_field(&form.fetch_interval_minutes, "Fetch interval");
     let max_entries_res =
         parse_optional_i64_field(&form.max_entries_override, "Max entries override");
+    let priority_res = parse_optional_i64_field(&form.source_priority, "Source priority");
 
-    let update_outcome = match (interval_res, max_entries_res) {
-        (Ok(fetch_interval_minutes), Ok(max_entries_override)) => {
+    let update_outcome = match (interval_res, max_entries_res, priority_res) {
+        (Ok(fetch_interval_minutes), Ok(max_entries_override), Ok(source_priority)) => {
             let input = UpdateFeedInput {
                 name: form.name.clone(),
                 feed_url: form.feed_url.clone(),
                 website_url: Some(form.website_url.clone()),
                 description: Some(form.description.clone()),
+                tags: form.tags.clone(),
+                source_priority: source_priority.unwrap_or(0),
                 enabled,
                 fetch_interval_minutes,
                 max_entries_override,
             };
             feeds::update_feed(&state.db, id, input).await
         }
-        (Err(e), _) | (_, Err(e)) => Err(e),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
     };
 
     match update_outcome {
@@ -600,6 +620,8 @@ async fn update_feed_handler(
                 form_feed_url: form.feed_url,
                 form_website_url: form.website_url,
                 form_description: form.description,
+                form_tags: form.tags,
+                form_source_priority: form.source_priority,
                 form_fetch_interval: form.fetch_interval_minutes,
                 form_max_entries: form.max_entries_override,
                 form_enabled: enabled,
@@ -681,6 +703,7 @@ struct ArticlesQuery {
     status: Option<String>,
     published_date: Option<String>,
     discovered_date: Option<String>,
+    search: Option<String>,
     page: Option<usize>,
     page_size: Option<usize>,
 }
@@ -703,6 +726,7 @@ struct ArticlesTemplate {
     selected_status: String,
     selected_published_date: String,
     selected_discovered_date: String,
+    selected_search: String,
 }
 
 async fn articles_page(
@@ -737,6 +761,12 @@ async fn articles_page(
         .map(str::trim)
         .unwrap_or_default()
         .to_string();
+    let selected_search = query
+        .search
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
 
     let page = query.page.unwrap_or(1).max(1);
     let page_size = query.page_size.unwrap_or(25).clamp(1, 100);
@@ -758,6 +788,11 @@ async fn articles_page(
         } else {
             Some(selected_discovered_date.clone())
         },
+        search: if selected_search.is_empty() {
+            None
+        } else {
+            Some(selected_search.clone())
+        },
         page,
         page_size,
     };
@@ -777,6 +812,9 @@ async fn articles_page(
         }
         if !selected_discovered_date.is_empty() {
             ser.append_pair("discovered_date", &selected_discovered_date);
+        }
+        if !selected_search.is_empty() {
+            ser.append_pair("search", &selected_search);
         }
         ser.append_pair("page", &target_page.to_string());
         ser.append_pair("page_size", &page_size.to_string());
@@ -812,6 +850,7 @@ async fn articles_page(
         selected_status,
         selected_published_date,
         selected_discovered_date,
+        selected_search,
     };
     render_html(tpl, None)
 }

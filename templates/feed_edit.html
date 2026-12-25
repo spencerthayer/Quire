@@ -38,6 +38,14 @@
                 <input id="description" name="description" type="text" maxlength="1000" value="{{ form_description }}">
             </div>
             <div class="form-group">
+                <label for="tags">Tags (comma-separated)</label>
+                <input id="tags" name="tags" type="text" maxlength="500" value="{{ form_tags }}">
+            </div>
+            <div class="form-group">
+                <label for="source_priority">Source Priority (0-100)</label>
+                <input id="source_priority" name="source_priority" type="number" min="0" max="100" value="{{ form_source_priority }}">
+            </div>
+            <div class="form-group">
                 <label for="fetch_interval_minutes">Fetch Interval Override (minutes, optional)</label>
                 <input id="fetch_interval_minutes" name="fetch_interval_minutes" type="number" min="5" max="10080" placeholder="Leave blank for default ({{ default_interval_minutes }} min)" value="{{ form_fetch_interval }}">
                 <div class="form-help">Between 5 and 10080 minutes (7 days). Leave empty to use global default.</div>
