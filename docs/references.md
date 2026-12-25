@@ -7,6 +7,7 @@ This document records the third-party repositories cloned into `./repos/` for ar
 * `./repos/` is ignored in both the root `.gitignore` (`/repos/`) and `repos/.gitignore` (`*` / `!.gitignore`).
 * Reference repositories must never be committed to version control or added as Git submodules.
 * No code from a reference repository may be copied into Quire unless its license is compatible with Quire's MIT license and proper copyright attribution is preserved.
+* Phase 4 (`src/ai/`) was written from scratch. CondenseIt and DistillFeed informed the budget check and the separation of ingestion from AI processing.
 * In Phase 1, **no source code was copied verbatim** from any reference repository. All Phase 1 modules were written from scratch for Quire.
 
 ---

@@ -158,6 +158,9 @@ services:
     environment:
       QUIRE_FETCH_ENABLED: "${QUIRE_REVIEW_FETCH_ENABLED:-false}"
       QUIRE_TIMEZONE: "${QUIRE_REVIEW_TIMEZONE:-America/Los_Angeles}"
+      # Compose fills these from .env otherwise; reviews must not spend money.
+      QUIRE_AI_ENABLED: "false"
+      QUIRE_AI_API_KEY: ""
     ports: !override
       - "${host_port}:8080"
 EOF

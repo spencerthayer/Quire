@@ -65,12 +65,12 @@ Build rich article search, categorization, tags, and retention management in the
 Integrate local and hosted LLM providers to analyze headlines, score relevance, classify topics, and summarize articles.
 
 ### Required Features
-* [ ] Provider-agnostic LLM client supporting local **Ollama** and **OpenAI-compatible** (`/v1/chat/completions`) endpoints.
-* [ ] Strictly decoupled AI pipeline that processes stored articles independently of RSS fetching.
-* [ ] Headline analysis and topic/category classification.
-* [ ] Configurable relevance scoring based on user-defined topic profiles.
-* [ ] Concise per-article summaries and multi-article editorial briefings.
-* [ ] Token usage tracking and daily/monthly cost circuit breakers.
+* [x] Provider-agnostic LLM client supporting local **Ollama** and **OpenAI-compatible** (`/v1/chat/completions`) endpoints.
+* [x] Strictly decoupled AI pipeline that processes stored articles independently of RSS fetching.
+* [x] Headline analysis and topic/category classification.
+* [x] Configurable relevance scoring based on a user-defined topic profile.
+* [x] Concise per-article summaries and multi-article editorial briefings.
+* [x] Token usage tracking and daily/monthly cost circuit breakers.
 
 ### Optional Enhancements
 * [ ] Semantic embedding similarity ranking cached in SQLite.

@@ -23,6 +23,9 @@ Quire is organized into focused internal modules within one crate:
 * **`src/articles/normalizer.rs`**: Relative URL resolution, conservative canonical URL normalization (stripping fragments and known tracking parameters such as `utm_*`, `fbclid`, `gclid`), whitespace normalization, and SHA-256 content hashing over normalized text.
 * **`src/articles/extractor.rs`**: Full-text article extraction using `dom_smoothie::Readability`, charset decoding, and summary fallback orchestration.
 * **`src/articles/sanitizer.rs`**: Untrusted HTML sanitization using `ammonia` and `dom_query`, stripping scripts, styles, forms, and navigation noise while converting `<img>` alt text into readable `<figure><figcaption>` captions.
+* **`src/ai/mod.rs`**: AI settings resolution, the `ai_jobs` queue, analysis and briefing storage, and the spending ledger. It reads stored articles only and is independent of feed fetching.
+* **`src/ai/client.rs`**: One request to Ollama's native `/api/chat` or an OpenAI-compatible `/chat/completions`, with a JSON schema for the reply. No proxies or redirects, a 300 second timeout, and a 4 MiB response limit.
+* **`src/ai/worker.rs`**: The AI worker loop, prompts, and validation of model replies. It runs one request at a time.
 * **`src/editions/mod.rs`**: Edition query access (scheduled EPUB/TXT generation planned for Phase 5).
 * **`src/web/mod.rs`**: Axum router, Askama HTML templates, double-submit cookie CSRF protection, manual fetch and retry handlers, pagination/filtering, and `GET /health`.
 
@@ -71,7 +74,7 @@ SQLite Article Storage
 Browser Article Library (/articles & /articles/{id})
 ```
 
-## 4. SQLite Schema (`migrations/0001` through `0007`)
+## 4. SQLite Schema (`migrations/0001` through `0008`)
 
 All connections enforce `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL`, `PRAGMA foreign_keys = ON`, and a 10-second busy timeout. Write-then-read transactions that can hit `SQLITE_BUSY` go through `db::with_write_retry` (`BEGIN IMMEDIATE`, three attempts, 250 ms then 1 s, plus or minus 20 percent jitter).
 
@@ -114,6 +117,15 @@ FTS5 index over article title, author, and extracted content. It reads its text 
 ### `pruned_articles`
 URLs of articles deleted by the retention policy. When `article_retention_days` is above 0, a background loop runs at startup, every hour, and when the workers are notified, for example after settings are saved. It deletes articles whose `discovered_at` is older than the limit, 200 per transaction. Articles in an edition or with a `queued` or `processing` extraction job are kept. Ingestion skips URLs in this table, because feeds often keep listing old entries. SQLite reuses the freed pages, so the database file stops growing but does not shrink.
 
+### `ai_jobs`
+Durable AI queue with one row per article or briefing. The worker creates rows for articles discovered in the last 7 days once their extraction job has settled. Manual requests run first, then the newest articles. Claims use a `claim_token` like extraction jobs. Problems that affect every job (budget reached, server unreachable, HTTP 401, 402, 403, 404, or 429) put the job back without counting the attempt and pause the worker. Timeouts, HTTP 5xx, and unusable replies count toward the limit of 3 attempts. Startup requeues jobs that a crash left in `processing`.
+
+### `article_analyses` and `ai_briefings`
+`article_analyses` holds the category, topics, relevance, and summary of an article and is deleted with it. `relevance` is NULL without a topic profile, and `summary` is NULL when only a headline was available. `ai_briefings.content` is JSON that includes the title and URL of each source, so a briefing outlives its articles. Briefing sections that cite no supplied article are dropped.
+
+### `ai_usage`
+One row per model request. The row is inserted with the worst-case cost in the same transaction that checks the budgets, before the request is sent, then corrected with the reported token counts. It is removed when the server rejected the request. After a timeout or crash the worst-case cost stays.
+
 ### `feed_fetch_runs`
 Stores execution history per feed (`trigger_type`, `status`, `started_at`, `completed_at`, `duration_ms`, `http_status`, `entries_seen`, `entries_skipped`, `entries_truncated`, `articles_inserted`, `articles_updated`, `articles_unchanged`, `extraction_queued`, `error_category`, `error_message`). Automatically pruned to the most recent 100 runs per feed on completion.
 
@@ -135,6 +147,9 @@ Quire fetches only public unicast addresses. `is_public_unicast` is an allow-lis
 * The classifier runs at four points: the URL literal, every DNS answer inside the fetcher (one restricted answer fails the request), every redirect, and `response.remote_addr()` after connect. A missing or unexpected peer is `SsrfBlocked`.
 * The client is built with `no_proxy()`, so `HTTP_PROXY` and `HTTPS_PROXY` cannot bypass pinning. Verified addresses are pinned with `resolve_to_addrs`. DNS resolution is wrapped in the request's remaining timeout. Redirects are followed manually, up to 5 hops.
 * If an upstream server uses a public address to proxy internal content, this check cannot see that.
+
+### AI server requests
+The AI server may be on the local network, so the public-address rule above does not apply to it. Link-local and cloud metadata addresses are refused. The base URL is editable in the browser and Quire has no login, so `QUIRE_AI_API_KEY` is only sent to a provider's default address or to a base URL from the environment. Only the `error` message of a failed reply is stored, never the body. Article text is untrusted input to the model: replies are parsed as JSON, limited in length, matched against known categories and sources, and escaped when rendered.
 
 ### Response & Parser Hardening
 * Responses are read via `bytes_stream()` with incremental byte-count enforcement (`10 MiB` default for feeds, `15 MiB` default for articles).

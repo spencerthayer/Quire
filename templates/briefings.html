@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+
+{% block title %}Briefings | Quire{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <div>
+        <h1>Briefings</h1>
+        <p>AI-written overviews of the most relevant analyzed articles. Every section links to its sources.</p>
+    </div>
+</div>
+
+{% match flash_message %}
+{% when Some with (msg) %}
+<div class="alert alert-success" role="status">{{ msg }}</div>
+{% when None %}
+{% endmatch %}
+
+<div class="card">
+    <h2>New Briefing</h2>
+    {% match ai_problem %}
+    {% when Some with (problem) %}
+    <p>{{ problem }} <a href="/settings">Open Settings</a></p>
+    {% when None %}
+    <form method="post" action="/briefings">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="form-group">
+            <label for="window_hours">Articles Discovered In</label>
+            <select id="window_hours" name="window_hours">
+                <option value="24">The last 24 hours</option>
+                <option value="168">The last 7 days</option>
+            </select>
+        </div>
+        <button class="btn btn-primary" type="submit">Write Briefing</button>
+    </form>
+    {% endmatch %}
+</div>
+
+{% for b in briefings %}
+<div class="card">
+    {% match b.content %}
+    {% when Some with (content) %}
+    <article class="article-reader">
+        <h2>{{ b.title }}</h2>
+        <p>{{ content.introduction }}</p>
+        {% for section in content.sections %}
+        <h3>{{ section.heading }}</h3>
+        <p>{{ section.text }}</p>
+        <ul class="form-help">
+            {% for source in section.sources %}
+            <li><a href="{{ source.url }}" target="_blank" rel="noopener noreferrer">{{ source.title }}</a></li>
+            {% endfor %}
+        </ul>
+        {% endfor %}
+    </article>
+    <p class="form-help">Written by <span class="mono">{{ b.model }}</span> from {{ b.article_count }} articles in {{ b.window_hours }} hours, requested {{ b.created_display }}. It may contain mistakes.</p>
+    {% when None %}
+    <h2>{% if b.status == "failed" %}Briefing failed{% else %}Briefing {{ b.status }}{% endif %}</h2>
+    <p class="form-help">Covers {{ b.window_hours }} hours, requested {{ b.created_display }}.</p>
+    {% match b.last_error %}
+    {% when Some with (err) %}
+    <p>{{ err }}</p>
+    {% when None %}
+    {% endmatch %}
+    {% endmatch %}
+</div>
+{% endfor %}
+{% endblock %}

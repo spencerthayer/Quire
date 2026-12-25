@@ -11,6 +11,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 use sqlx::{ConnectOptions, Connection, FromRow, Sqlite, SqlitePool, Transaction};
 use tracing::{debug, info, warn};
 
+use crate::config::AI_OPTIONS;
 use crate::error::{AppError, AppResult};
 
 #[derive(Debug, Clone, Serialize)]
@@ -441,14 +442,11 @@ pub async fn upsert_settings(pool: &SqlitePool, entries: &[(&str, &str)]) -> App
         "max_feed_entries",
         "fetch_max_attempts",
         "article_retention_days",
-        "ai_provider",
-        "ai_base_url",
-        "ai_model",
     ];
 
     let mut tx = pool.begin().await?;
     for &(key, value) in entries {
-        if !ALLOWED_KEYS.contains(&key) {
+        if !ALLOWED_KEYS.contains(&key) && !AI_OPTIONS.iter().any(|o| o.key == key) {
             return Err(crate::error::AppError::Validation(format!(
                 "Setting key '{key}' cannot be stored in the database."
             )));

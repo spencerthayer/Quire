@@ -159,27 +159,37 @@
                 <div class="form-help">Locked by environment variable <span class="mono">QUIRE_ARTICLE_RETENTION_DAYS</span>.</div>
                 {% endif %}
             </div>
+        </div>
+        <h3>AI Analysis</h3>
+        <p class="form-help">Article text is sent to the configured server. The API key can only be set with <span class="mono">QUIRE_AI_API_KEY</span>.</p>
+        <div class="form-grid">
+            {% for item in ai_settings %}
             <div class="form-group">
-                <label for="ai_provider">AI Provider (<span class="mono">QUIRE_AI_PROVIDER</span>)</label>
-                <input id="ai_provider" name="ai_provider" type="text" value="{{ form_ai_provider }}" {% if ai_provider_locked %}disabled{% endif %} placeholder="ollama / openai / openrouter">
-                {% if ai_provider_locked %}
-                <div class="form-help">Locked by environment variable <span class="mono">QUIRE_AI_PROVIDER</span>.</div>
+                <label for="{{ item.key }}">{{ item.label }}</label>
+                {% if item.key == "ai_enabled" %}
+                <select id="{{ item.key }}" name="{{ item.key }}" {% if !item.editable_in_ui %}disabled{% endif %}>
+                    <option value="true" {% if item.value == "true" %}selected{% endif %}>On</option>
+                    <option value="false" {% if item.value != "true" %}selected{% endif %}>Off</option>
+                </select>
+                {% else if item.key == "ai_provider" %}
+                <select id="{{ item.key }}" name="{{ item.key }}" {% if !item.editable_in_ui %}disabled{% endif %}>
+                    <option value="">Not set</option>
+                    {% for p in ["ollama", "openai", "openrouter"] %}
+                    <option value="{{ p }}" {% if item.value == *p %}selected{% endif %}>{{ p }}</option>
+                    {% endfor %}
+                </select>
+                {% else if item.key == "ai_topic_profile" %}
+                <textarea id="{{ item.key }}" name="{{ item.key }}" rows="4" maxlength="2000" {% if !item.editable_in_ui %}disabled{% endif %}>{{ item.value }}</textarea>
+                {% else if item.key == "ai_base_url" || item.key == "ai_model" %}
+                <input id="{{ item.key }}" name="{{ item.key }}" type="text" value="{{ item.value }}" {% if !item.editable_in_ui %}disabled{% endif %}>
+                {% else %}
+                <input id="{{ item.key }}" name="{{ item.key }}" type="number" min="0" max="100000" step="any" value="{{ item.value }}" {% if !item.editable_in_ui %}disabled{% endif %}>
                 {% endif %}
+                <div class="form-help">
+                    {% if item.editable_in_ui %}{{ item.description }}{% else %}Locked by environment variable <span class="mono">{{ item.env_var }}</span>.{% endif %}
+                </div>
             </div>
-            <div class="form-group">
-                <label for="ai_base_url">AI Base URL (<span class="mono">QUIRE_AI_BASE_URL</span>)</label>
-                <input id="ai_base_url" name="ai_base_url" type="url" value="{{ form_ai_base_url }}" {% if ai_base_url_locked %}disabled{% endif %} placeholder="http://ollama:11434/v1">
-                {% if ai_base_url_locked %}
-                <div class="form-help">Locked by environment variable <span class="mono">QUIRE_AI_BASE_URL</span>.</div>
-                {% endif %}
-            </div>
-            <div class="form-group">
-                <label for="ai_model">AI Model (<span class="mono">QUIRE_AI_MODEL</span>)</label>
-                <input id="ai_model" name="ai_model" type="text" value="{{ form_ai_model }}" {% if ai_model_locked %}disabled{% endif %} placeholder="llama3.2:3b">
-                {% if ai_model_locked %}
-                <div class="form-help">Locked by environment variable <span class="mono">QUIRE_AI_MODEL</span>.</div>
-                {% endif %}
-            </div>
+            {% endfor %}
         </div>
         <button class="btn btn-primary" type="submit">Save Database Settings</button>
     </form>

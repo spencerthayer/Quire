@@ -30,12 +30,12 @@ Quire is developed in incremental phases (see [`docs/roadmap.md`](docs/roadmap.m
 | Article library full-text search across titles, authors, and extracted content (FTS5) | **Implemented** | Phase 3 |
 | Feed tags and source-priority ordering in the article library | **Implemented** | Phase 3 |
 | Configurable article retention and automatic cleanup (off by default) | **Implemented** | Phase 3 |
-| AI relevance scoring, classification, and editorial briefings (Ollama / OpenAI) | Planned | Phase 4 |
+| AI classification, relevance scoring, summaries, and briefings with spending limits (Ollama / OpenAI-compatible) | **Implemented** | Phase 4 |
 | Scheduled daily/weekly edition composition and EPUB / TXT export | Planned | Phase 5 |
 | Automated ElevenReader publication delivery | Planned | Phase 6 |
 | Multi-profile schedules, per-source rules, and advanced automation | Planned | Phase 7 |
 
-> **Note on Current Scope**: Phases 1, 2, and 3 are complete. Quire can search the article library, tag and prioritize feeds, delete old articles after a configurable number of days, subscribe to RSS/Atom feeds, poll them automatically or manually, deduplicate entries across feeds, extract and sanitize full article content (with summary fallback), and display articles and fetch diagnostics in the browser. AI summarization (Phase 4), EPUB/TXT edition generation (Phase 5), and ElevenReader delivery (Phase 6) are not yet active.
+> **Note on Current Scope**: Phases 1 to 4 are complete. Quire can classify, score, and summarize articles with a local or hosted model, write briefings, search the article library, tag and prioritize feeds, delete old articles after a configurable number of days, subscribe to RSS/Atom feeds, poll them automatically or manually, deduplicate entries across feeds, extract and sanitize full article content (with summary fallback), and display articles and fetch diagnostics in the browser. EPUB/TXT edition generation (Phase 5) and ElevenReader delivery (Phase 6) are not yet active.
 
 > **Note on ElevenReader Integration**: ElevenReader does not currently publish an official public REST API for third-party document uploads. Quire's planned Phase 6 integration will rely on an experimental, undocumented Firebase token refresh and upload workflow unless an official ElevenLabs/ElevenReader API becomes available.
 
@@ -59,6 +59,20 @@ Quire is developed in incremental phases (see [`docs/roadmap.md`](docs/roadmap.m
 * Visit `/feeds/{id}` to inspect the **Recent Fetch History** table (`HTTP` status code, duration in milliseconds, error category, and message).
 * Visit `/` (**Dashboard**) to see **Recent Ingestion Failures** across all feeds and current extraction queue counts.
 * If a feed returns `ssrf_blocked`, verify that the feed URL and its redirects point to public internet addresses rather than private LAN or loopback IPs.
+
+---
+
+## AI Analysis & Briefings
+
+AI is off until it is configured. Set the provider, model, and (for hosted providers) token prices on `/settings` or with `QUIRE_AI_*` variables.
+
+* **Automatic analysis**: When turned on, each article from the last 7 days gets a category, topics, a summary, and a relevance score from 0 to 100 against your topic profile. Older articles are only analyzed when you click **Analyze** on the article page.
+* **Briefings**: `/briefings` combines up to 20 of the most relevant summaries from the last day or week. Every section links to its sources.
+* **Budgets**: Before each request, Quire adds its highest possible cost to what was already spent. If the total exceeds the daily or monthly budget, the request is not sent and processing pauses. The dashboard shows spending based on the prices you entered, so check them against your provider's price list.
+* **Ollama in Docker**: Use `http://host.docker.internal:11434` when Ollama runs on the Docker host. Ollama must listen on an address the container can reach (`OLLAMA_HOST=0.0.0.0`).
+* **LM Studio, llama.cpp, vLLM**: Choose `openai`, set the base URL, and enter `0` for both prices.
+* **Privacy**: Headlines and article text are sent to the configured server. Use a local model to keep them on your network.
+* **API key**: Quire has no login, so the key is only sent to the provider's default address or to a base URL set with `QUIRE_AI_BASE_URL`, never to one entered in the browser.
 
 ---
 
@@ -88,10 +102,16 @@ Configuration is resolved in strict priority order: **Environment variables (`QU
 | `QUIRE_FETCH_RETRY_INITIAL_SECONDS` | `2` | Active (Phase 2) | Initial retry backoff in seconds |
 | `QUIRE_FETCH_RETRY_MAX_SECONDS` | `30` | Active (Phase 2) | Maximum retry backoff in seconds |
 | `QUIRE_ARTICLE_RETENTION_DAYS` | `0` (keep forever) | Active (Phase 3) | Permanently delete articles this many days after discovery (`0..=3650`), except those used in an edition or waiting for extraction |
-| `QUIRE_AI_PROVIDER` | *(empty)* | Reserved (Phase 4) | LLM provider (`ollama`, `openai`, `openrouter`) |
-| `QUIRE_AI_BASE_URL` | *(empty)* | Reserved (Phase 4) | Base URL for OpenAI-compatible or Ollama server |
-| `QUIRE_AI_MODEL` | *(empty)* | Reserved (Phase 4) | Model identifier for scoring and summarization |
-| `QUIRE_AI_API_KEY` | *(empty)* | Reserved (Phase 4) | Secret API key (environment only; never displayed) |
+| `QUIRE_AI_ENABLED` | `false` | Active (Phase 4) | Analyze new articles automatically |
+| `QUIRE_AI_PROVIDER` | *(empty)* | Active (Phase 4) | `ollama`, `openai` (any OpenAI-compatible server), or `openrouter` |
+| `QUIRE_AI_BASE_URL` | provider's address | Active (Phase 4) | Model server address |
+| `QUIRE_AI_MODEL` | *(empty)* | Active (Phase 4) | Model name |
+| `QUIRE_AI_API_KEY` | *(empty)* | Active (Phase 4) | Secret API key (environment only; never displayed) |
+| `QUIRE_AI_TOPIC_PROFILE` | *(empty)* | Active (Phase 4) | Your interests in plain words; empty skips relevance scoring |
+| `QUIRE_AI_INPUT_PRICE` | *(empty)*; `0` for Ollama | Active (Phase 4) | US dollars per million input tokens |
+| `QUIRE_AI_OUTPUT_PRICE` | *(empty)*; `0` for Ollama | Active (Phase 4) | US dollars per million output tokens |
+| `QUIRE_AI_DAILY_BUDGET_USD` | `1` | Active (Phase 4) | Daily spending limit (UTC); `0` allows only free models |
+| `QUIRE_AI_MONTHLY_BUDGET_USD` | `10` | Active (Phase 4) | Monthly spending limit (UTC); `0` allows only free models |
 | `QUIRE_ELEVENREADER_REFRESH_TOKEN` | *(empty)* | Reserved (Phase 6) | Secret Firebase refresh token (environment only; never displayed) |
 
 ---

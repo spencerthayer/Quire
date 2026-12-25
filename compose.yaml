@@ -16,6 +16,20 @@ services:
       QUIRE_DATABASE_URL: "sqlite:///data/quire.db"
       QUIRE_LOG_LEVEL: "${QUIRE_LOG_LEVEL:-info}"
       QUIRE_TIMEZONE: "${QUIRE_TIMEZONE:-America/Los_Angeles}"
+      # Empty values leave the setting to the Settings page.
+      QUIRE_AI_ENABLED: "${QUIRE_AI_ENABLED:-}"
+      QUIRE_AI_PROVIDER: "${QUIRE_AI_PROVIDER:-}"
+      QUIRE_AI_BASE_URL: "${QUIRE_AI_BASE_URL:-}"
+      QUIRE_AI_MODEL: "${QUIRE_AI_MODEL:-}"
+      QUIRE_AI_API_KEY: "${QUIRE_AI_API_KEY:-}"
+      QUIRE_AI_TOPIC_PROFILE: "${QUIRE_AI_TOPIC_PROFILE:-}"
+      QUIRE_AI_INPUT_PRICE: "${QUIRE_AI_INPUT_PRICE:-}"
+      QUIRE_AI_OUTPUT_PRICE: "${QUIRE_AI_OUTPUT_PRICE:-}"
+      QUIRE_AI_DAILY_BUDGET_USD: "${QUIRE_AI_DAILY_BUDGET_USD:-}"
+      QUIRE_AI_MONTHLY_BUDGET_USD: "${QUIRE_AI_MONTHLY_BUDGET_USD:-}"
+    # Lets the container reach a model server on the Docker host.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - quire_data:/data
     healthcheck:

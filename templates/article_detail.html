@@ -81,6 +81,54 @@
 {% endif %}
 
 <div class="card">
+    <div class="card-header-row">
+        <h2>AI Analysis</h2>
+        <form class="inline-form" method="post" action="/articles/{{ article.id }}/analyze">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button class="btn btn-secondary btn-sm" type="submit" {% if ai_problem.is_some() %}disabled{% endif %}>{% if analysis.is_some() %}Analyze Again{% else %}Analyze{% endif %}</button>
+        </form>
+    </div>
+    {% match analysis %}
+    {% when Some with (a) %}
+    <p>
+        <span class="badge badge-db">{{ a.category }}</span>
+        {% match a.relevance %}
+        {% when Some with (score) %}
+        <span class="badge badge-enabled">Relevance {{ score }}</span>
+        {% when None %}
+        {% endmatch %}
+        {{ a.topics }}
+    </p>
+    {% match a.summary %}
+    {% when Some with (summary) %}
+    <p>{{ summary }}</p>
+    {% when None %}
+    <p class="form-help">Only the headline was available, so there is no summary.</p>
+    {% endmatch %}
+    <p class="form-help">Written by <span class="mono">{{ a.model }}</span> on {{ analyzed_display }}. It may contain mistakes.</p>
+    {% when None %}
+    <p class="form-help">This article has not been analyzed.</p>
+    {% endmatch %}
+    {% match ai_job %}
+    {% when Some with (job) %}
+    {% if job.status == "queued" || job.status == "processing" %}
+    <p class="form-help">Analysis is {{ job.status }}. <a href="/articles/{{ article.id }}">Refresh</a></p>
+    {% endif %}
+    {% match job.last_error %}
+    {% when Some with (err) %}
+    <p class="form-help">Last attempt: {{ err }}</p>
+    {% when None %}
+    {% endmatch %}
+    {% when None %}
+    {% endmatch %}
+    {% match ai_problem %}
+    {% when Some with (problem) %}
+    <p class="form-help">{{ problem }}</p>
+    {% when None %}
+    {% endmatch %}
+</div>
+
+<div class="card">
     <h2>Article Content ({{ article.display_state }})</h2>
     {% match sanitized_body_html %}
     {% when Some with (html) %}

@@ -46,6 +46,19 @@
                 <label for="search">Search title, author, and article content</label>
                 <input id="search" name="search" type="search" value="{{ selected_search }}">
             </div>
+            <div class="form-group">
+                <label for="category">AI Category</label>
+                <select id="category" name="category">
+                    <option value="">All Categories</option>
+                    {% for c in categories %}
+                    <option value="{{ c }}" {% if selected_category == *c %}selected{% endif %}>{{ c }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div class="form-group">
+                <label for="min_relevance">Minimum AI Relevance (0-100)</label>
+                <input id="min_relevance" name="min_relevance" type="number" min="0" max="100" value="{{ selected_min_relevance }}">
+            </div>
         </div>
         <div class="actions-cell">
             <button class="btn btn-primary" type="submit">Apply Filters</button>
@@ -82,6 +95,11 @@
                 <tr>
                     <td>
                         <a href="/articles/{{ item.row.id }}"><strong>{{ item.row.title }}</strong></a>
+                        {% match item.row.ai_category %}
+                        {% when Some with (category) %}
+                        <div class="form-help">{{ category }}{% match item.row.ai_relevance %}{% when Some with (score) %} &middot; relevance {{ score }}{% when None %}{% endmatch %}</div>
+                        {% when None %}
+                        {% endmatch %}
                     </td>
                     <td>
                         {% match item.row.feed_id %}

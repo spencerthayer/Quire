@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use askama::Template;
@@ -12,15 +13,16 @@ use sqlx::SqlitePool;
 use tower_http::services::ServeDir;
 use url::Url;
 
+use crate::ai::{self, AiJobState, AiOverview, AiSettings, ArticleAnalysis, BriefingContent};
 use crate::articles::sanitizer::sanitize_article_html;
 use crate::articles::{
     self, ArticleDetail, ArticleFeedSourceRow, ArticleFilter, ArticleSummaryRow,
 };
 use crate::config::{
-    AppConfig, ConfigSource, ResolvedSetting, format_timestamp_for_tz, parse_bool_setting,
-    validate_concurrency, validate_fetch_interval_minutes, validate_max_attempts,
-    validate_max_entries, validate_max_response_bytes, validate_retention_days,
-    validate_timeout_seconds, validate_timezone,
+    AI_OPTIONS, AppConfig, ConfigSource, ResolvedSetting, format_timestamp_for_tz,
+    parse_bool_setting, validate_ai_option, validate_concurrency, validate_fetch_interval_minutes,
+    validate_max_attempts, validate_max_entries, validate_max_response_bytes,
+    validate_retention_days, validate_timeout_seconds, validate_timezone,
 };
 use crate::db::{self, DashboardCounts, DbHealth};
 use crate::editions::{self, EditionRow};
@@ -83,6 +85,11 @@ pub fn create_router(state: AppState) -> Router {
         .route("/articles", get(articles_page))
         .route("/articles/{id}", get(article_detail_page))
         .route("/articles/{id}/extract", post(extract_article_handler))
+        .route("/articles/{id}/analyze", post(analyze_article_handler))
+        .route(
+            "/briefings",
+            get(briefings_page).post(create_briefing_handler),
+        )
         .route("/editions", get(editions_page))
         .route(
             "/settings",
@@ -172,6 +179,8 @@ struct DashboardTemplate {
     fetch_interval_minutes: u32,
     last_ingestion_display: String,
     recent_failures: Vec<DashboardFailureView>,
+    ai_overview: AiOverview,
+    ai_settings: AiSettings,
 }
 
 async fn dashboard_page(State(state): State<AppState>) -> AppResult<Response> {
@@ -208,6 +217,8 @@ async fn dashboard_page(State(state): State<AppState>) -> AppResult<Response> {
         fetch_interval_minutes: rt_cfg.fetch_interval_minutes,
         last_ingestion_display,
         recent_failures,
+        ai_overview: ai::get_ai_overview(&state.db).await?,
+        ai_settings: AiSettings::load(&state.db, &state.config).await?,
     };
     render_html(tpl, None)
 }
@@ -705,6 +716,8 @@ struct ArticlesQuery {
     published_date: Option<String>,
     discovered_date: Option<String>,
     search: Option<String>,
+    category: Option<String>,
+    min_relevance: Option<String>,
     page: Option<usize>,
     page_size: Option<usize>,
 }
@@ -728,6 +741,9 @@ struct ArticlesTemplate {
     selected_published_date: String,
     selected_discovered_date: String,
     selected_search: String,
+    categories: [&'static str; 10],
+    selected_category: String,
+    selected_min_relevance: String,
 }
 
 async fn articles_page(
@@ -769,6 +785,17 @@ async fn articles_page(
         .unwrap_or_default()
         .to_string();
 
+    let selected_category = query
+        .category
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    let min_relevance = query
+        .min_relevance
+        .as_deref()
+        .and_then(|s| s.trim().parse::<i64>().ok());
+
     let page = query.page.unwrap_or(1).max(1);
     let page_size = query.page_size.unwrap_or(25).clamp(1, 100);
 
@@ -794,6 +821,8 @@ async fn articles_page(
         } else {
             Some(selected_search.clone())
         },
+        category: (!selected_category.is_empty()).then(|| selected_category.clone()),
+        min_relevance,
         page,
         page_size,
     };
@@ -816,6 +845,12 @@ async fn articles_page(
         }
         if !selected_search.is_empty() {
             ser.append_pair("search", &selected_search);
+        }
+        if !selected_category.is_empty() {
+            ser.append_pair("category", &selected_category);
+        }
+        if let Some(min) = min_relevance {
+            ser.append_pair("min_relevance", &min.to_string());
         }
         ser.append_pair("page", &target_page.to_string());
         ser.append_pair("page_size", &page_size.to_string());
@@ -852,6 +887,9 @@ async fn articles_page(
         selected_published_date,
         selected_discovered_date,
         selected_search,
+        categories: ai::CATEGORIES,
+        selected_category,
+        selected_min_relevance: min_relevance.map(|m| m.to_string()).unwrap_or_default(),
     };
     render_html(tpl, None)
 }
@@ -868,6 +906,10 @@ struct ArticleDetailTemplate {
     last_attempt_display: String,
     next_retry_display: String,
     sources: Vec<ArticleFeedSourceRow>,
+    analysis: Option<ArticleAnalysis>,
+    analyzed_display: String,
+    ai_job: Option<AiJobState>,
+    ai_problem: Option<String>,
     csrf_token: String,
     flash_message: Option<String>,
 }
@@ -882,6 +924,9 @@ async fn article_detail_page(
     let rt_cfg = state.coordinator.load_runtime_config().await?;
     let article = articles::get_article_by_id(&state.db, id).await?;
     let sources = articles::list_article_sources(&state.db, id).await?;
+    let analysis = ai::get_article_analysis(&state.db, id).await?;
+    let ai_job = ai::get_article_job_state(&state.db, id).await?;
+    let ai_settings = AiSettings::load(&state.db, &state.config).await?;
 
     let base_url = Url::parse(&article.canonical_url).ok();
     // Re-sanitize stored HTML at render time on the blocking pool (QUA-018)
@@ -929,6 +974,13 @@ async fn article_detail_page(
         last_attempt_display,
         next_retry_display,
         sources,
+        analyzed_display: analysis
+            .as_ref()
+            .map(|a| format_timestamp_for_tz(&a.analyzed_at, &rt_cfg.timezone))
+            .unwrap_or_default(),
+        analysis,
+        ai_job,
+        ai_problem: ai_settings.endpoint.err(),
         csrf_token,
         flash_message: map_flash_code(query.msg.as_deref()),
     };
@@ -952,6 +1004,102 @@ async fn extract_article_handler(
         "extraction_already_running"
     };
     Ok(Redirect::to(&format!("/articles/{id}?msg={msg}")).into_response())
+}
+
+async fn analyze_article_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Form(form): Form<CsrfOnlyPayload>,
+) -> AppResult<Response> {
+    verify_csrf(&headers, &form.csrf_token)?;
+    let msg = if ai::enqueue_article_analysis(&state.db, id).await? {
+        state.coordinator.notify_workers();
+        "analysis_queued"
+    } else {
+        "analysis_already_running"
+    };
+    Ok(Redirect::to(&format!("/articles/{id}?msg={msg}")).into_response())
+}
+
+struct BriefingView {
+    title: String,
+    status: String,
+    last_error: Option<String>,
+    window_hours: i64,
+    created_display: String,
+    article_count: i64,
+    model: String,
+    content: Option<BriefingContent>,
+}
+
+#[derive(Template)]
+#[template(path = "briefings.html")]
+struct BriefingsTemplate {
+    app_version: &'static str,
+    active_nav: &'static str,
+    briefings: Vec<BriefingView>,
+    ai_problem: Option<String>,
+    csrf_token: String,
+    flash_message: Option<String>,
+}
+
+async fn briefings_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<FlashQuery>,
+) -> AppResult<Response> {
+    let (csrf_token, set_cookie) = ensure_csrf_token(&headers);
+    let rt_cfg = state.coordinator.load_runtime_config().await?;
+    let ai_settings = AiSettings::load(&state.db, &state.config).await?;
+    let briefings = ai::list_briefings(&state.db, 20)
+        .await?
+        .into_iter()
+        .map(|row| BriefingView {
+            title: row.title.unwrap_or_else(|| "Untitled briefing".to_string()),
+            status: row.status,
+            last_error: row.last_error,
+            window_hours: row.window_hours,
+            created_display: format_timestamp_for_tz(&row.created_at, &rt_cfg.timezone),
+            article_count: row.article_count,
+            model: row.model.unwrap_or_default(),
+            content: row
+                .content
+                .as_deref()
+                .and_then(|json| serde_json::from_str(json).ok()),
+        })
+        .collect();
+    let tpl = BriefingsTemplate {
+        app_version: APP_VERSION,
+        active_nav: "briefings",
+        briefings,
+        ai_problem: ai_settings.endpoint.err(),
+        csrf_token,
+        flash_message: map_flash_code(query.msg.as_deref()),
+    };
+    render_html(tpl, set_cookie)
+}
+
+#[derive(Debug, Deserialize)]
+struct BriefingFormPayload {
+    csrf_token: String,
+    window_hours: u32,
+}
+
+async fn create_briefing_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<BriefingFormPayload>,
+) -> AppResult<Response> {
+    verify_csrf(&headers, &form.csrf_token)?;
+    if !(1..=744).contains(&form.window_hours) {
+        return Err(AppError::Validation(
+            "Briefing period must be between 1 and 744 hours.".to_string(),
+        ));
+    }
+    ai::enqueue_briefing(&state.db, form.window_hours).await?;
+    state.coordinator.notify_workers();
+    Ok(Redirect::to("/briefings?msg=briefing_queued").into_response())
 }
 
 #[derive(Template)]
@@ -1005,12 +1153,7 @@ struct SettingsTemplate {
     fetch_max_attempts_locked: bool,
     form_article_retention_days: String,
     article_retention_days_locked: bool,
-    form_ai_provider: String,
-    ai_provider_locked: bool,
-    form_ai_base_url: String,
-    ai_base_url_locked: bool,
-    form_ai_model: String,
-    ai_model_locked: bool,
+    ai_settings: Vec<ResolvedSetting>,
 }
 
 async fn settings_page(
@@ -1054,12 +1197,9 @@ pub struct SettingsFormPayload {
     pub fetch_max_attempts: Option<String>,
     #[serde(default)]
     pub article_retention_days: Option<String>,
-    #[serde(default)]
-    pub ai_provider: Option<String>,
-    #[serde(default)]
-    pub ai_base_url: Option<String>,
-    #[serde(default)]
-    pub ai_model: Option<String>,
+    /// Remaining fields; only the keys in `AI_OPTIONS` are read.
+    #[serde(flatten)]
+    pub other: HashMap<String, String>,
 }
 
 async fn update_settings_handler(
@@ -1130,21 +1270,6 @@ async fn update_settings_handler(
             &form.article_retention_days,
             state.config.article_retention_days_source,
             "QUIRE_ARTICLE_RETENTION_DAYS",
-        ),
-        (
-            &form.ai_provider,
-            state.config.ai_provider_source,
-            "QUIRE_AI_PROVIDER",
-        ),
-        (
-            &form.ai_base_url,
-            state.config.ai_base_url_source,
-            "QUIRE_AI_BASE_URL",
-        ),
-        (
-            &form.ai_model,
-            state.config.ai_model_source,
-            "QUIRE_AI_MODEL",
         ),
     ];
 
@@ -1362,51 +1487,29 @@ async fn update_settings_handler(
         }
     }
 
-    if state.config.ai_provider_source != ConfigSource::Environment
-        && let Some(prov) = &form.ai_provider
-    {
-        let trimmed = prov.trim();
-        if trimmed.chars().count() > 100 {
+    for option in &AI_OPTIONS {
+        let Some(raw) = form.other.get(option.key) else {
+            continue;
+        };
+        if state.config.is_ai_option_locked(option.key) {
             return render_settings_error(
                 &state,
                 form.csrf_token,
-                "AI Provider must not exceed 100 characters.".to_string(),
+                format!("Setting controlled by {} is locked by an environment variable and cannot be modified.", option.env_var),
             )
             .await;
         }
-        updates.push(("ai_provider", trimmed.to_string()));
-    }
-
-    if state.config.ai_base_url_source != ConfigSource::Environment
-        && let Some(base_url) = &form.ai_base_url
-    {
-        let trimmed = base_url.trim();
-        if !trimmed.is_empty() {
-            match validate_http_url_allowing_local_ai(trimmed) {
-                Ok(normalized) => updates.push(("ai_base_url", normalized)),
-                Err(AppError::Validation(err)) => {
-                    return render_settings_error(&state, form.csrf_token, err).await;
-                }
-                Err(other) => return Err(other),
+        if raw.trim().is_empty() {
+            updates.push((option.key, String::new()));
+            continue;
+        }
+        match validate_ai_option(option, raw) {
+            Ok(value) => updates.push((option.key, value)),
+            Err(AppError::Validation(err)) => {
+                return render_settings_error(&state, form.csrf_token, err).await;
             }
-        } else {
-            updates.push(("ai_base_url", String::new()));
+            Err(other) => return Err(other),
         }
-    }
-
-    if state.config.ai_model_source != ConfigSource::Environment
-        && let Some(model) = &form.ai_model
-    {
-        let trimmed = model.trim();
-        if trimmed.chars().count() > 200 {
-            return render_settings_error(
-                &state,
-                form.csrf_token,
-                "AI Model must not exceed 200 characters.".to_string(),
-            )
-            .await;
-        }
-        updates.push(("ai_model", trimmed.to_string()));
     }
 
     let borrowed: Vec<(&str, &str)> = updates.iter().map(|(k, v)| (*k, v.as_str())).collect();
@@ -1482,42 +1585,16 @@ fn build_settings_template(
         form_article_retention_days: find_val("article_retention_days"),
         article_retention_days_locked: config.article_retention_days_source
             == ConfigSource::Environment,
-        form_ai_provider: find_val("ai_provider"),
-        ai_provider_locked: config.ai_provider_source == ConfigSource::Environment,
-        form_ai_base_url: find_val("ai_base_url"),
-        ai_base_url_locked: config.ai_base_url_source == ConfigSource::Environment,
-        form_ai_model: find_val("ai_model"),
-        ai_model_locked: config.ai_model_source == ConfigSource::Environment,
+        ai_settings: resolved
+            .iter()
+            .filter(|s| AI_OPTIONS.iter().any(|o| o.key == s.key))
+            .cloned()
+            .collect(),
         settings: resolved,
         csrf_token,
         flash_message,
         error_message,
     }
-}
-
-fn validate_http_url_allowing_local_ai(raw: &str) -> AppResult<String> {
-    let parsed = url::Url::parse(raw.trim()).map_err(|_| {
-        AppError::Validation("AI Base URL must be a valid http:// or https:// URL.".to_string())
-    })?;
-    match parsed.scheme() {
-        "http" | "https" => {}
-        _ => {
-            return Err(AppError::Validation(
-                "AI Base URL must use http or https scheme.".to_string(),
-            ));
-        }
-    }
-    if parsed.host_str().is_none() {
-        return Err(AppError::Validation(
-            "AI Base URL must include a host.".to_string(),
-        ));
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(AppError::Validation(
-            "AI Base URL must not embed credentials.".to_string(),
-        ));
-    }
-    Ok(parsed.to_string())
 }
 
 fn map_flash_code(code: Option<&str>) -> Option<String> {
@@ -1536,6 +1613,11 @@ fn map_flash_code(code: Option<&str>) -> Option<String> {
         Some("extraction_queued") => Some("Article content extraction queued.".to_string()),
         Some("extraction_already_running") => {
             Some("Article extraction is already in progress.".to_string())
+        }
+        Some("analysis_queued") => Some("AI analysis queued.".to_string()),
+        Some("analysis_already_running") => Some("AI analysis is already in progress.".to_string()),
+        Some("briefing_queued") => {
+            Some("Briefing queued. Refresh this page in a minute.".to_string())
         }
         Some("settings_saved") => Some("Database settings saved.".to_string()),
         _ => None,

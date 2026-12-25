@@ -134,6 +134,10 @@ pub struct ArticleSummaryRow {
     pub extracted_content_type: String,
     pub has_extracted_content: bool,
     pub created_at: String,
+    #[sqlx(default)]
+    pub ai_category: Option<String>,
+    #[sqlx(default)]
+    pub ai_relevance: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -182,6 +186,8 @@ pub struct ArticleFilter {
     pub published_date: Option<String>,
     pub discovered_date: Option<String>,
     pub search: Option<String>,
+    pub category: Option<String>,
+    pub min_relevance: Option<i64>,
     pub page: usize,
     pub page_size: usize,
 }
@@ -234,7 +240,7 @@ struct ExistingArticleRow {
     extracted_content_type: String,
 }
 
-fn generate_claim_token() -> String {
+pub(crate) fn generate_claim_token() -> String {
     let mut bytes = [0u8; 16];
     rand::rng().fill(&mut bytes);
     let mut out = String::with_capacity(32);
@@ -1268,6 +1274,7 @@ pub async fn query_articles_paginated(
     let count_sql = format!(
         "SELECT COUNT(*)
          FROM articles a
+         LEFT JOIN article_analyses an ON an.article_id = a.id
          WHERE (?1 IS NULL OR a.feed_id = ?1 OR EXISTS (
                     SELECT 1 FROM article_feed_sources afs
                     WHERE afs.article_id = a.id AND afs.feed_id = ?1
@@ -1278,7 +1285,9 @@ pub async fn query_articles_paginated(
            AND (?5 IS NULL OR EXISTS (
                     SELECT 1 FROM article_search s
                     WHERE s.rowid = a.id AND article_search MATCH ?5
-                ))"
+                ))
+           AND (?6 IS NULL OR an.category = ?6)
+           AND (?7 IS NULL OR an.relevance >= ?7)"
     );
 
     let (total_count,): (i64,) = sqlx::query_as(&count_sql)
@@ -1287,6 +1296,8 @@ pub async fn query_articles_paginated(
         .bind(pub_date)
         .bind(disc_date)
         .bind(search.as_deref())
+        .bind(filter.category.as_deref())
+        .bind(filter.min_relevance)
         .fetch_one(pool)
         .await?;
     let items_sql = format!(
@@ -1305,9 +1316,12 @@ pub async fn query_articles_paginated(
             {DISPLAY_STATE_SQL} AS display_state,
             a.extracted_content_type,
             (a.extracted_content IS NOT NULL AND a.extracted_content != '') AS has_extracted_content,
-            a.created_at
+            a.created_at,
+            an.category AS ai_category,
+            an.relevance AS ai_relevance
          FROM articles a
          LEFT JOIN feeds f ON f.id = a.feed_id
+         LEFT JOIN article_analyses an ON an.article_id = a.id
          WHERE (?1 IS NULL OR a.feed_id = ?1 OR EXISTS (
                     SELECT 1 FROM article_feed_sources afs
                     WHERE afs.article_id = a.id AND afs.feed_id = ?1
@@ -1319,6 +1333,8 @@ pub async fn query_articles_paginated(
                     SELECT 1 FROM article_search s
                     WHERE s.rowid = a.id AND article_search MATCH ?5
                 ))
+           AND (?6 IS NULL OR an.category = ?6)
+           AND (?7 IS NULL OR an.relevance >= ?7)
          ORDER BY COALESCE((
                     SELECT MAX(f2.source_priority)
                     FROM article_feed_sources afs2
@@ -1326,7 +1342,7 @@ pub async fn query_articles_paginated(
                     WHERE afs2.article_id = a.id
                 ), 0) DESC,
                   COALESCE(a.published_at, a.discovered_at) DESC, a.id DESC
-         LIMIT ?6 OFFSET ?7"
+         LIMIT ?8 OFFSET ?9"
     );
 
     let items = sqlx::query_as::<_, ArticleSummaryRow>(&items_sql)
@@ -1335,6 +1351,8 @@ pub async fn query_articles_paginated(
         .bind(pub_date)
         .bind(disc_date)
         .bind(search.as_deref())
+        .bind(filter.category.as_deref())
+        .bind(filter.min_relevance)
         .bind(page_size as i64)
         .bind(offset)
         .fetch_all(pool)

@@ -52,7 +52,7 @@
         <tbody>
             <tr>
                 <th>Application</th>
-                <td>Quire v{{ app_version }} (Phase 2 RSS/Atom Ingestion &amp; Article Extraction)</td>
+                <td>Quire v{{ app_version }}</td>
             </tr>
             <tr>
                 <th>HTTP Status</th>
@@ -66,6 +66,36 @@
                     {% else %}
                     <span class="badge badge-disabled">Paused</span>
                     {% endif %}
+                </td>
+            </tr>
+            <tr>
+                <th>AI Analysis</th>
+                <td>
+                    {% match ai_settings.endpoint %}
+                    {% when Err with (problem) %}
+                    <span class="badge badge-disabled">Not ready</span> {{ problem }}
+                    {% when Ok with (endpoint) %}
+                    {% if ai_settings.auto_enabled %}
+                    <span class="badge badge-enabled">Automatic</span>
+                    {% else %}
+                    <span class="badge badge-disabled">Manual only</span>
+                    {% endif %}
+                    <span class="mono">{{ endpoint.model }}</span>
+                    {% endmatch %}
+                    <div class="form-help">{{ ai_overview.analyzed }} articles analyzed &middot; {{ ai_overview.queued }} jobs waiting &middot; {{ ai_overview.failed }} failed</div>
+                    {% match ai_overview.last_error %}
+                    {% when Some with (err) %}
+                    <div class="form-help">Latest problem: {{ err }}</div>
+                    {% when None %}
+                    {% endmatch %}
+                </td>
+            </tr>
+            <tr>
+                <th>AI Spending (UTC)</th>
+                <td>
+                    Today ${{ "{:.4}"|format(ai_overview.today_usd) }} of ${{ "{:.2}"|format(ai_settings.daily_budget_usd) }}
+                    &middot; this month ${{ "{:.4}"|format(ai_overview.month_usd) }} of ${{ "{:.2}"|format(ai_settings.monthly_budget_usd) }}
+                    <div class="form-help">{{ ai_overview.month_tokens }} tokens this month. Costs use the prices in Settings.</div>
                 </td>
             </tr>
             <tr>

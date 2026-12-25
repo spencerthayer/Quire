@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use chrono_tz::Tz;
 use serde::Serialize;
+use url::{Host, Url};
 
 use crate::error::{AppError, AppResult};
 
@@ -35,6 +36,82 @@ pub const DEFAULT_FETCH_HISTORY_RETENTION: i64 = 100;
 
 // Phase 3 Library Defaults
 pub const DEFAULT_ARTICLE_RETENTION_DAYS: u32 = 0; // 0 keeps articles forever
+
+/// A nonsecret AI setting. All of them share one code path, unlike the typed
+/// ingestion settings above.
+pub struct AiOption {
+    pub key: &'static str,
+    pub env_var: &'static str,
+    pub label: &'static str,
+    pub description: &'static str,
+    pub default: &'static str,
+}
+
+pub const AI_OPTIONS: [AiOption; 9] = [
+    AiOption {
+        key: "ai_enabled",
+        env_var: "QUIRE_AI_ENABLED",
+        label: "Automatic AI Analysis",
+        description: "Analyze new articles automatically. Manual analysis and briefings work either way.",
+        default: "false",
+    },
+    AiOption {
+        key: "ai_provider",
+        env_var: "QUIRE_AI_PROVIDER",
+        label: "AI Provider",
+        description: "ollama, openai (any OpenAI-compatible server), or openrouter.",
+        default: "",
+    },
+    AiOption {
+        key: "ai_base_url",
+        env_var: "QUIRE_AI_BASE_URL",
+        label: "AI Base URL",
+        description: "Leave empty for the provider's default address. Must be set by environment variable when an API key is used.",
+        default: "",
+    },
+    AiOption {
+        key: "ai_model",
+        env_var: "QUIRE_AI_MODEL",
+        label: "AI Model",
+        description: "Model name as the provider lists it.",
+        default: "",
+    },
+    AiOption {
+        key: "ai_topic_profile",
+        env_var: "QUIRE_AI_TOPIC_PROFILE",
+        label: "Topic Profile",
+        description: "What interests you, in plain words, one topic per line. Articles are scored 0 to 100 against it. Changes apply to later analyses. Leave empty to skip scoring.",
+        default: "",
+    },
+    AiOption {
+        key: "ai_input_price",
+        env_var: "QUIRE_AI_INPUT_PRICE",
+        label: "Input Price (USD per Million Tokens)",
+        description: "Required for openai and openrouter; use 0 for a free server. Ollama defaults to 0.",
+        default: "",
+    },
+    AiOption {
+        key: "ai_output_price",
+        env_var: "QUIRE_AI_OUTPUT_PRICE",
+        label: "Output Price (USD per Million Tokens)",
+        description: "Required for openai and openrouter; use 0 for a free server. Ollama defaults to 0.",
+        default: "",
+    },
+    AiOption {
+        key: "ai_daily_budget_usd",
+        env_var: "QUIRE_AI_DAILY_BUDGET_USD",
+        label: "Daily AI Budget (USD)",
+        description: "Requests that could exceed this are not sent. Resets at midnight UTC. 0 allows only free models.",
+        default: "1",
+    },
+    AiOption {
+        key: "ai_monthly_budget_usd",
+        env_var: "QUIRE_AI_MONTHLY_BUDGET_USD",
+        label: "Monthly AI Budget (USD)",
+        description: "Requests that could exceed this are not sent. Resets on the first of the month UTC. 0 allows only free models.",
+        default: "10",
+    },
+];
 
 /// Redacted wrapper for secret configuration strings so they can never be
 /// accidentally printed in Debug or Display output.
@@ -173,14 +250,11 @@ pub struct AppConfig {
     pub article_retention_days: u32,
     pub article_retention_days_source: ConfigSource,
 
-    // Reserved Phase 4 & 6 Configuration
-    pub ai_provider: Option<String>,
-    pub ai_provider_source: ConfigSource,
-    pub ai_base_url: Option<String>,
-    pub ai_base_url_source: ConfigSource,
-    pub ai_model: Option<String>,
-    pub ai_model_source: ConfigSource,
+    // Phase 4 AI Configuration: the `AI_OPTIONS` that are set in the environment
+    ai_env: HashMap<&'static str, String>,
     pub ai_api_key: Option<SecretString>,
+
+    // Reserved Phase 6 Configuration
     pub elevenreader_refresh_token: Option<SecretString>,
 }
 
@@ -417,20 +491,14 @@ impl AppConfig {
                 None => (DEFAULT_ARTICLE_RETENTION_DAYS, ConfigSource::Default),
             };
 
-        let (ai_provider, ai_provider_source) = match get_non_empty("QUIRE_AI_PROVIDER") {
-            Some(v) => (Some(v), ConfigSource::Environment),
-            None => (None, ConfigSource::Default),
-        };
-
-        let (ai_base_url, ai_base_url_source) = match get_non_empty("QUIRE_AI_BASE_URL") {
-            Some(v) => (Some(v), ConfigSource::Environment),
-            None => (None, ConfigSource::Default),
-        };
-
-        let (ai_model, ai_model_source) = match get_non_empty("QUIRE_AI_MODEL") {
-            Some(v) => (Some(v), ConfigSource::Environment),
-            None => (None, ConfigSource::Default),
-        };
+        let mut ai_env = HashMap::new();
+        for option in &AI_OPTIONS {
+            if let Some(raw) = get_non_empty(option.env_var) {
+                let value = validate_ai_option(option, &raw)
+                    .map_err(|e| AppError::Config(format!("{}: {e}", option.env_var)))?;
+                ai_env.insert(option.key, value);
+            }
+        }
 
         let ai_api_key = get_non_empty("QUIRE_AI_API_KEY").map(SecretString::new);
         let elevenreader_refresh_token =
@@ -477,12 +545,7 @@ impl AppConfig {
             fetch_retry_max_seconds_source,
             article_retention_days,
             article_retention_days_source,
-            ai_provider,
-            ai_provider_source,
-            ai_base_url,
-            ai_base_url_source,
-            ai_model,
-            ai_model_source,
+            ai_env,
             ai_api_key,
             elevenreader_refresh_token,
         })
@@ -649,6 +712,31 @@ impl AppConfig {
         }
     }
 
+    pub fn is_ai_option_locked(&self, key: &str) -> bool {
+        self.ai_env.contains_key(key)
+    }
+
+    /// Effective value of an [`AI_OPTIONS`] setting and where it came from.
+    pub fn ai_option(
+        &self,
+        key: &str,
+        db_settings: &HashMap<String, String>,
+    ) -> (String, ConfigSource) {
+        if let Some(value) = self.ai_env.get(key) {
+            return (value.clone(), ConfigSource::Environment);
+        }
+        let Some(option) = AI_OPTIONS.iter().find(|o| o.key == key) else {
+            return (String::new(), ConfigSource::Default);
+        };
+        match db_settings.get(key).map(|raw| raw.trim()) {
+            Some(raw) if !raw.is_empty() => match validate_ai_option(option, raw) {
+                Ok(value) => (value, ConfigSource::Database),
+                Err(_) => (option.default.to_string(), ConfigSource::Default),
+            },
+            _ => (option.default.to_string(), ConfigSource::Default),
+        }
+    }
+
     /// Merge nonsecret settings from the SQLite `settings` table while respecting
     /// environment variable precedence (environment variables always win).
     pub fn resolve_settings(&self, db_settings: &HashMap<String, String>) -> Vec<ResolvedSetting> {
@@ -664,33 +752,6 @@ impl AppConfig {
                 (ConfigSource::Database, true)
             } else {
                 (ConfigSource::Default, true)
-            }
-        };
-
-        let resolve_opt = |env_val: &Option<String>,
-                           env_source: ConfigSource,
-                           db_key: &str,
-                           default_display: &str,
-                           editable_when_unlocked: bool|
-         -> (String, ConfigSource, bool) {
-            if env_source == ConfigSource::Environment {
-                (
-                    env_val.clone().unwrap_or_default(),
-                    ConfigSource::Environment,
-                    false,
-                )
-            } else if let Some(db_val) = db_settings.get(db_key).filter(|v| !v.trim().is_empty()) {
-                (
-                    db_val.clone(),
-                    ConfigSource::Database,
-                    editable_when_unlocked,
-                )
-            } else {
-                (
-                    default_display.to_string(),
-                    ConfigSource::Default,
-                    editable_when_unlocked,
-                )
             }
         };
 
@@ -722,24 +783,7 @@ impl AppConfig {
         let (ar_src, ar_edit) =
             resolve_src(self.article_retention_days_source, "article_retention_days");
 
-        let (ai_prov_val, ai_prov_src, ai_prov_edit) = resolve_opt(
-            &self.ai_provider,
-            self.ai_provider_source,
-            "ai_provider",
-            "",
-            true,
-        );
-        let (ai_url_val, ai_url_src, ai_url_edit) = resolve_opt(
-            &self.ai_base_url,
-            self.ai_base_url_source,
-            "ai_base_url",
-            "",
-            true,
-        );
-        let (ai_mod_val, ai_mod_src, ai_mod_edit) =
-            resolve_opt(&self.ai_model, self.ai_model_source, "ai_model", "", true);
-
-        vec![
+        let mut settings = vec![
             ResolvedSetting {
                 key: "host",
                 env_var: "QUIRE_HOST",
@@ -920,36 +964,21 @@ impl AppConfig {
                 editable_in_ui: ar_edit,
                 phase_status: "Active (Phase 3)",
             },
+        ];
+        settings.extend(AI_OPTIONS.iter().map(|option| {
+            let (value, source) = self.ai_option(option.key, db_settings);
             ResolvedSetting {
-                key: "ai_provider",
-                env_var: "QUIRE_AI_PROVIDER",
-                label: "AI Provider",
-                description: "LLM provider identifier (for example: ollama, openai, openrouter).",
-                value: ai_prov_val,
-                source: ai_prov_src,
-                editable_in_ui: ai_prov_edit,
-                phase_status: "Reserved (Phase 4)",
-            },
-            ResolvedSetting {
-                key: "ai_base_url",
-                env_var: "QUIRE_AI_BASE_URL",
-                label: "AI Base URL",
-                description: "Base URL for OpenAI-compatible or local Ollama inference endpoints.",
-                value: ai_url_val,
-                source: ai_url_src,
-                editable_in_ui: ai_url_edit,
-                phase_status: "Reserved (Phase 4)",
-            },
-            ResolvedSetting {
-                key: "ai_model",
-                env_var: "QUIRE_AI_MODEL",
-                label: "AI Model",
-                description: "Model name used for article scoring and editorial summaries.",
-                value: ai_mod_val,
-                source: ai_mod_src,
-                editable_in_ui: ai_mod_edit,
-                phase_status: "Reserved (Phase 4)",
-            },
+                key: option.key,
+                env_var: option.env_var,
+                label: option.label,
+                description: option.description,
+                value,
+                source,
+                editable_in_ui: source != ConfigSource::Environment,
+                phase_status: "Active (Phase 4)",
+            }
+        }));
+        settings.extend([
             ResolvedSetting {
                 key: "ai_api_key",
                 env_var: "QUIRE_AI_API_KEY",
@@ -966,7 +995,7 @@ impl AppConfig {
                     ConfigSource::Default
                 },
                 editable_in_ui: false,
-                phase_status: "Reserved (Phase 4)",
+                phase_status: "Active (Phase 4)",
             },
             ResolvedSetting {
                 key: "elevenreader_refresh_token",
@@ -986,8 +1015,74 @@ impl AppConfig {
                 editable_in_ui: false,
                 phase_status: "Reserved (Phase 6)",
             },
-        ]
+        ]);
+        settings
     }
+}
+
+/// Validate one nonempty AI setting and return its normalized form.
+pub fn validate_ai_option(option: &AiOption, raw: &str) -> AppResult<String> {
+    let raw = raw.trim();
+    let label = option.label;
+    let max_chars = |max: usize| {
+        if raw.chars().count() > max {
+            return Err(AppError::Validation(format!(
+                "{label} must not exceed {max} characters."
+            )));
+        }
+        Ok(raw.to_string())
+    };
+    match option.key {
+        "ai_enabled" => Ok(parse_bool_setting(raw, label)?.to_string()),
+        "ai_provider" => match raw.to_ascii_lowercase() {
+            p if ["ollama", "openai", "openrouter"].contains(&p.as_str()) => Ok(p),
+            _ => Err(AppError::Validation(format!(
+                "{label} must be ollama, openai, or openrouter."
+            ))),
+        },
+        "ai_base_url" => Ok(validate_ai_base_url(raw)?.to_string()),
+        "ai_model" => max_chars(200),
+        "ai_topic_profile" => max_chars(2000),
+        _ => raw
+            .parse::<f64>()
+            .ok()
+            .filter(|amount| (0.0..=100_000.0).contains(amount))
+            .map(|amount| amount.to_string())
+            .ok_or_else(|| {
+                AppError::Validation(format!("{label} must be a number between 0 and 100000."))
+            }),
+    }
+}
+
+/// Unlike feed URLs, the AI server may be on this machine or the local network. Cloud
+/// metadata addresses are still refused.
+pub fn validate_ai_base_url(raw: &str) -> AppResult<Url> {
+    let invalid = |reason: &str| AppError::Validation(format!("AI Base URL {reason}"));
+    let parsed =
+        Url::parse(raw.trim()).map_err(|_| invalid("must be a valid http:// or https:// URL."))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(invalid("must use http or https scheme."));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(invalid("must not embed credentials."));
+    }
+    let metadata = match parsed.host() {
+        None => return Err(invalid("must include a host.")),
+        Some(Host::Ipv4(ip)) => ip.is_link_local(),
+        Some(Host::Ipv6(ip)) => {
+            ip.is_unicast_link_local() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_link_local())
+        }
+        Some(Host::Domain(name)) => {
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            name == "metadata.google.internal" || name == "instance-data"
+        }
+    };
+    if metadata {
+        return Err(invalid(
+            "must not point to a link-local or metadata address.",
+        ));
+    }
+    Ok(parsed)
 }
 
 pub fn validate_timezone(tz: &str) -> AppResult<()> {
