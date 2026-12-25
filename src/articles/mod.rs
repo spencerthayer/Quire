@@ -420,6 +420,16 @@ async fn upsert_single_entry(
         return Ok(EntryUpsertOutcome::Unchanged);
     }
 
+    // Feeds keep listing entries after retention removed them; do not re-import.
+    let (pruned,): (bool,) =
+        sqlx::query_as("SELECT EXISTS (SELECT 1 FROM pruned_articles WHERE canonical_url = ?)")
+            .bind(&entry.canonical_url)
+            .fetch_one(&mut **tx)
+            .await?;
+    if pruned {
+        return Ok(EntryUpsertOutcome::Unchanged);
+    }
+
     // If the publisher reused an existing `external_guid` on the same feed for a
     // brand-new canonical URL, clear the old GUID in `article_feed_sources` so
     // distinct URLs are never merged.
@@ -479,6 +489,53 @@ async fn upsert_single_entry(
     let queued = enqueue_extraction_job_in_tx(tx, article_id, "auto", max_attempts, true).await?;
 
     Ok(EntryUpsertOutcome::Inserted { queued })
+}
+
+/// Delete one batch of articles discovered more than `retention_days` ago and
+/// record their URLs in `pruned_articles`. Articles in an edition or with a queued
+/// or running extraction job are kept. Returns the number deleted; 0 means done.
+pub async fn prune_expired_articles(pool: &SqlitePool, retention_days: u32) -> AppResult<usize> {
+    if retention_days == 0 {
+        return Ok(0);
+    }
+    let cutoff = (Utc::now() - ChronoDuration::days(i64::from(retention_days)))
+        .to_rfc3339_opts(SecondsFormat::Secs, true);
+
+    with_write_retry(pool, |tx| {
+        let cutoff = cutoff.clone();
+        Box::pin(async move {
+            let urls: Vec<(String,)> = sqlx::query_as(
+                "DELETE FROM articles
+                 WHERE id IN (
+                     SELECT a.id
+                     FROM articles a
+                     WHERE a.discovered_at < ?
+                       AND NOT EXISTS (
+                           SELECT 1 FROM edition_articles e WHERE e.article_id = a.id
+                       )
+                       AND NOT EXISTS (
+                           SELECT 1 FROM article_extraction_jobs j
+                           WHERE j.article_id = a.id AND j.status IN ('queued', 'processing')
+                       )
+                     ORDER BY a.discovered_at
+                     LIMIT 200
+                 )
+                 RETURNING canonical_url",
+            )
+            .bind(&cutoff)
+            .fetch_all(&mut **tx)
+            .await?;
+
+            for (url,) in &urls {
+                sqlx::query("INSERT OR IGNORE INTO pruned_articles (canonical_url) VALUES (?)")
+                    .bind(url)
+                    .execute(&mut **tx)
+                    .await?;
+            }
+            Ok(urls.len())
+        })
+    })
+    .await
 }
 
 /// Enqueue or reset an extraction job for `article_id` inside an active SQLite

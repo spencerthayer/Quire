@@ -440,6 +440,7 @@ pub async fn upsert_settings(pool: &SqlitePool, entries: &[(&str, &str)]) -> App
         "max_article_response_bytes",
         "max_feed_entries",
         "fetch_max_attempts",
+        "article_retention_days",
         "ai_provider",
         "ai_base_url",
         "ai_model",

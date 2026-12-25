@@ -33,6 +33,9 @@ pub const DEFAULT_FETCH_RETRY_MAX_SECONDS: u64 = 30;
 pub const DEFAULT_MAX_REDIRECTS: usize = 5;
 pub const DEFAULT_FETCH_HISTORY_RETENTION: i64 = 100;
 
+// Phase 3 Library Defaults
+pub const DEFAULT_ARTICLE_RETENTION_DAYS: u32 = 0; // 0 keeps articles forever
+
 /// Redacted wrapper for secret configuration strings so they can never be
 /// accidentally printed in Debug or Display output.
 #[derive(Clone, PartialEq, Eq)]
@@ -120,6 +123,7 @@ pub struct RuntimeIngestionConfig {
     pub fetch_retry_max_seconds: u64,
     pub max_redirects: usize,
     pub fetch_history_retention: i64,
+    pub article_retention_days: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -164,6 +168,10 @@ pub struct AppConfig {
     pub fetch_retry_initial_seconds_source: ConfigSource,
     pub fetch_retry_max_seconds: u64,
     pub fetch_retry_max_seconds_source: ConfigSource,
+
+    // Phase 3 Library Configuration
+    pub article_retention_days: u32,
+    pub article_retention_days_source: ConfigSource,
 
     // Reserved Phase 4 & 6 Configuration
     pub ai_provider: Option<String>,
@@ -399,6 +407,16 @@ impl AppConfig {
             ),
         };
 
+        let (article_retention_days, article_retention_days_source) =
+            match get_non_empty("QUIRE_ARTICLE_RETENTION_DAYS") {
+                Some(v) => (
+                    validate_retention_days(&v, "QUIRE_ARTICLE_RETENTION_DAYS")
+                        .map_err(|e| AppError::Config(e.to_string()))?,
+                    ConfigSource::Environment,
+                ),
+                None => (DEFAULT_ARTICLE_RETENTION_DAYS, ConfigSource::Default),
+            };
+
         let (ai_provider, ai_provider_source) = match get_non_empty("QUIRE_AI_PROVIDER") {
             Some(v) => (Some(v), ConfigSource::Environment),
             None => (None, ConfigSource::Default),
@@ -457,6 +475,8 @@ impl AppConfig {
             fetch_retry_initial_seconds_source,
             fetch_retry_max_seconds,
             fetch_retry_max_seconds_source,
+            article_retention_days,
+            article_retention_days_source,
             ai_provider,
             ai_provider_source,
             ai_base_url,
@@ -597,6 +617,16 @@ impl AppConfig {
                 .unwrap_or(self.fetch_max_attempts)
         };
 
+        let article_retention_days =
+            if self.article_retention_days_source == ConfigSource::Environment {
+                self.article_retention_days
+            } else {
+                db_settings
+                    .get("article_retention_days")
+                    .and_then(|s| validate_retention_days(s, "article_retention_days").ok())
+                    .unwrap_or(self.article_retention_days)
+            };
+
         RuntimeIngestionConfig {
             timezone,
             fetch_enabled,
@@ -615,6 +645,7 @@ impl AppConfig {
             fetch_retry_max_seconds: self.fetch_retry_max_seconds,
             max_redirects: DEFAULT_MAX_REDIRECTS,
             fetch_history_retention: DEFAULT_FETCH_HISTORY_RETENTION,
+            article_retention_days,
         }
     }
 
@@ -688,6 +719,8 @@ impl AppConfig {
         );
         let (me_src, me_edit) = resolve_src(self.max_feed_entries_source, "max_feed_entries");
         let (ma_src, ma_edit) = resolve_src(self.fetch_max_attempts_source, "fetch_max_attempts");
+        let (ar_src, ar_edit) =
+            resolve_src(self.article_retention_days_source, "article_retention_days");
 
         let (ai_prov_val, ai_prov_src, ai_prov_edit) = resolve_opt(
             &self.ai_provider,
@@ -878,6 +911,16 @@ impl AppConfig {
                 phase_status: "Active (Phase 2)",
             },
             ResolvedSetting {
+                key: "article_retention_days",
+                env_var: "QUIRE_ARTICLE_RETENTION_DAYS",
+                label: "Article Retention (Days)",
+                description: "Permanently delete articles this many days after discovery (0..=3650; 0 keeps them forever). Articles used in an edition are kept.",
+                value: rt.article_retention_days.to_string(),
+                source: ar_src,
+                editable_in_ui: ar_edit,
+                phase_status: "Active (Phase 3)",
+            },
+            ResolvedSetting {
                 key: "ai_provider",
                 env_var: "QUIRE_AI_PROVIDER",
                 label: "AI Provider",
@@ -1062,6 +1105,18 @@ pub fn validate_max_attempts(raw: &str, label: &str) -> AppResult<u32> {
         )));
     }
     Ok(val)
+}
+
+pub fn validate_retention_days(raw: &str, label: &str) -> AppResult<u32> {
+    raw.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|days| *days <= 3650)
+        .ok_or_else(|| {
+            AppError::Validation(format!(
+                "{label} must be an integer between 0 and 3650 days (0 keeps articles forever)."
+            ))
+        })
 }
 
 pub fn validate_retry_seconds(raw: &str, label: &str, min: u64, max: u64) -> AppResult<u64> {

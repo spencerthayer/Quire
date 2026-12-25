@@ -52,7 +52,7 @@ Build rich article search, categorization, tags, and retention management in the
 ### Required Features
 * [x] Full-text search across article titles, authors, and extracted content (SQLite FTS5).
 * [x] Feed tags and source priority ordering in the article library.
-* [ ] Configurable article retention and cleanup policies to bound disk usage.
+* [x] Configurable article retention and cleanup policies to bound disk usage (`QUIRE_ARTICLE_RETENTION_DAYS`, off by default).
 
 ### Optional Enhancements
 * [ ] Star/bookmark articles for manual inclusion in the next edition.

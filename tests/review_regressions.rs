@@ -42,6 +42,7 @@ use quire::web::AppState;
 use sqlx::SqlitePool;
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
+use tower::ServiceExt;
 use url::Url;
 
 /// Resolver that maps every hostname to the fixture address WITHOUT any IP
@@ -879,6 +880,145 @@ async fn r21_feed_delete_preserves_edition_membership() {
     .unwrap();
     assert!(feed_id.is_none());
     assert_eq!(name, "(removed feed)");
+}
+
+#[tokio::test]
+async fn retention_prunes_only_expired_unreferenced_articles() {
+    let (_t, st) = state_with(Arc::new(SystemDnsResolver), &[]).await;
+    let fid = new_feed(&st.db, "https://feed.example.com/rss").await;
+
+    // More than one 200-row batch, plus three articles that must survive.
+    let entries: Vec<_> = (0..450)
+        .map(|i| entry(&format!("https://a.example.com/{i}"), None, None))
+        .chain(["edition", "queued", "recent"].map(|n| {
+            let mut e = entry(&format!("https://a.example.com/{n}"), None, None);
+            // An old publication date alone must not expire a new discovery.
+            e.published_at = Some("2001-01-01T00:00:00Z".to_string());
+            e
+        }))
+        .collect();
+    persist_discovered_entries(&st.db, fid, &entries, 3)
+        .await
+        .unwrap();
+    for sql in [
+        "UPDATE article_extraction_jobs SET status = 'completed'
+         WHERE article_id != (SELECT id FROM articles WHERE canonical_url LIKE '%/queued')",
+        "UPDATE articles SET discovered_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-31 days')
+         WHERE canonical_url NOT LIKE '%/recent'",
+        "UPDATE articles SET discovered_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-29 days')
+         WHERE canonical_url LIKE '%/recent'",
+        "INSERT INTO editions (title, publication_date) VALUES ('E', '2026-11-01')",
+        "INSERT INTO edition_articles (edition_id, article_id, position)
+         SELECT 1, id, 0 FROM articles WHERE canonical_url LIKE '%/edition'",
+    ] {
+        sqlx::query(sql).execute(&st.db).await.unwrap();
+    }
+
+    // Off by default, and an explicit 0 also keeps everything.
+    assert_eq!(st.coordinator.run_retention_cleanup().await.unwrap(), 0);
+    db::upsert_settings(&st.db, &[("article_retention_days", "0")])
+        .await
+        .unwrap();
+    assert_eq!(st.coordinator.run_retention_cleanup().await.unwrap(), 0);
+
+    db::upsert_settings(&st.db, &[("article_retention_days", "30")])
+        .await
+        .unwrap();
+    assert_eq!(st.coordinator.run_retention_cleanup().await.unwrap(), 450);
+    let survivors: Vec<(String,)> =
+        sqlx::query_as("SELECT canonical_url FROM articles ORDER BY canonical_url")
+            .fetch_all(&st.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        survivors,
+        ["edition", "queued", "recent"].map(|n| (format!("https://a.example.com/{n}"),))
+    );
+    // Fails if the external-content search index disagrees with `articles`.
+    sqlx::query("INSERT INTO article_search(article_search, rank) VALUES ('integrity-check', 1)")
+        .execute(&st.db)
+        .await
+        .unwrap();
+
+    // The feed still lists everything: nothing pruned may come back.
+    let stats = persist_discovered_entries(&st.db, fid, &entries, 3)
+        .await
+        .unwrap();
+    assert_eq!((stats.inserted, stats.extraction_queued), (0, 0));
+    assert_eq!(stats.unchanged, entries.len());
+}
+
+#[tokio::test]
+async fn retention_runs_when_the_setting_is_saved() {
+    let (_t, st) = state_with(
+        Arc::new(SystemDnsResolver),
+        &[("QUIRE_FETCH_ENABLED", "false")],
+    )
+    .await;
+    let fid = new_feed(&st.db, "https://feed.example.com/rss").await;
+    persist_discovered_entries(
+        &st.db,
+        fid,
+        &[entry("https://a.example.com/1", None, None)],
+        3,
+    )
+    .await
+    .unwrap();
+    for sql in [
+        "UPDATE article_extraction_jobs SET status = 'completed'",
+        "UPDATE articles SET discovered_at = '2001-01-01T00:00:00Z'",
+    ] {
+        sqlx::query(sql).execute(&st.db).await.unwrap();
+    }
+    let handle = st
+        .coordinator
+        .spawn_background_loop(Duration::from_millis(50));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let count = || async {
+        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM articles")
+            .fetch_one(&st.db)
+            .await
+            .unwrap();
+        n
+    };
+    assert_eq!(count().await, 1, "retention must be off by default");
+
+    let post = |days: &'static str| {
+        quire::web::create_router(st.clone()).oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/settings")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(header::COOKIE, "quire_csrf=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+                .body(Body::from(format!(
+                    "csrf_token=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&article_retention_days={days}"
+                )))
+                .unwrap(),
+        )
+    };
+    for invalid in ["-1", "3651", "abc"] {
+        assert_eq!(
+            post(invalid).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(count().await, 1);
+    assert_eq!(post("30").await.unwrap().status(), StatusCode::SEE_OTHER);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while count().await != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("saving the setting did not start cleanup");
+
+    st.coordinator.signal_shutdown();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(6), handle)
+            .await
+            .unwrap()
+            .unwrap()
+    );
 }
 
 #[tokio::test]

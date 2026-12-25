@@ -18,7 +18,7 @@ Quire is organized into focused internal modules within one crate:
 * **`src/feeds/validation.rs`**: Centralized outbound HTTP URL validation, IPv4/IPv6 restricted network classification (`is_disallowed_ip`), and injectable DNS hostname resolution (`HostResolver` / `SystemDnsResolver`).
 * **`src/feeds/fetcher.rs`**: Shared outbound HTTP execution engine (`fetch_url_with_retries`) handling DNS pinning, redirect validation, conditional requests (`If-None-Match` / `If-Modified-Since`), streaming byte limits, timeouts, and exponential backoff with jitter and `Retry-After` support.
 * **`src/feeds/parser.rs`**: RSS 2.0, RSS 1.0/RDF, and Atom 1.0 parsing via `feed-rs`, character set decoding (`encoding_rs`), XXE/DTD entity rejection, entry metadata extraction, and per-fetch entry truncation.
-* **`src/feeds/scheduler.rs`**: `IngestionCoordinator` with two dispatchers (feed fetch and article extraction). Each admits a new claim only while its in-flight count is below the configured limit. Manual actions mark SQLite rows due and notify the dispatchers. Startup takes an exclusive lock on `{data_dir}/quire.lock` before opening the database. A second process exits with `Another Quire instance is using {dir}`. The data directory must be on local storage. The lock is not reliable on NFS or SMB.
+* **`src/feeds/scheduler.rs`**: `IngestionCoordinator` with two dispatchers (feed fetch and article extraction) and an article retention loop. Each dispatcher admits a new claim only while its in-flight count is below the configured limit. Manual actions mark SQLite rows due and notify the dispatchers. Startup takes an exclusive lock on `{data_dir}/quire.lock` before opening the database. A second process exits with `Another Quire instance is using {dir}`. The data directory must be on local storage. The lock is not reliable on NFS or SMB.
 * **`src/articles/mod.rs`**: Transactional article deduplication and persistence (`persist_discovered_entries`), cross-feed source tracking (`article_feed_sources`), SQLite-backed extraction job claiming (`claim_next_extraction_job`) and completion (`complete_extraction_job`) using `BEGIN IMMEDIATE`, and paginated/filtered article queries.
 * **`src/articles/normalizer.rs`**: Relative URL resolution, conservative canonical URL normalization (stripping fragments and known tracking parameters such as `utm_*`, `fbclid`, `gclid`), whitespace normalization, and SHA-256 content hashing over normalized text.
 * **`src/articles/extractor.rs`**: Full-text article extraction using `dom_smoothie::Readability`, charset decoding, and summary fallback orchestration.
@@ -71,7 +71,7 @@ SQLite Article Storage
 Browser Article Library (/articles & /articles/{id})
 ```
 
-## 4. SQLite Schema (`migrations/0001` through `0004`)
+## 4. SQLite Schema (`migrations/0001` through `0007`)
 
 All connections enforce `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL`, `PRAGMA foreign_keys = ON`, and a 10-second busy timeout. Write-then-read transactions that can hit `SQLITE_BUSY` go through `db::with_write_retry` (`BEGIN IMMEDIATE`, three attempts, 250 ms then 1 s, plus or minus 20 percent jitter).
 
@@ -107,6 +107,12 @@ Article retries use one budget. The article HTTP layer retries only a connection
 
 ### `article_feed_sources`
 Associates articles with every feed that discovered them (`PRIMARY KEY (article_id, feed_id)`). When multiple feeds link to the same `canonical_url`, the article body is stored once in `articles` while each feed's discovery timestamp and GUID are recorded in `article_feed_sources`. Deleting a feed removes its source rows. A shared article is then repointed to its earliest remaining source. An article that is in no edition and has no remaining source is deleted. An article that is in an edition stays, with `feed_id` NULL, and the UI shows the source as "(removed feed)".
+
+### `article_search`
+FTS5 index over article title, author, and extracted content. It reads its text from `articles` and is kept in sync by triggers.
+
+### `pruned_articles`
+URLs of articles deleted by the retention policy. When `article_retention_days` is above 0, a background loop runs at startup, every hour, and when the workers are notified, for example after settings are saved. It deletes articles whose `discovered_at` is older than the limit, 200 per transaction. Articles in an edition or with a `queued` or `processing` extraction job are kept. Ingestion skips URLs in this table, because feeds often keep listing old entries. SQLite reuses the freed pages, so the database file stops growing but does not shrink.
 
 ### `feed_fetch_runs`
 Stores execution history per feed (`trigger_type`, `status`, `started_at`, `completed_at`, `duration_ms`, `http_status`, `entries_seen`, `entries_skipped`, `entries_truncated`, `articles_inserted`, `articles_updated`, `articles_unchanged`, `extraction_queued`, `error_category`, `error_message`). Automatically pruned to the most recent 100 runs per feed on completion.

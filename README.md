@@ -29,13 +29,13 @@ Quire is developed in incremental phases (see [`docs/roadmap.md`](docs/roadmap.m
 | Background feed scheduler, manual "Fetch Now", fetch history & article reader UI | **Implemented** | Phase 2 |
 | Article library full-text search across titles, authors, and extracted content (FTS5) | **Implemented** | Phase 3 |
 | Feed tags and source-priority ordering in the article library | **Implemented** | Phase 3 |
-| Configurable article retention and cleanup policies | Planned | Phase 3 |
+| Configurable article retention and automatic cleanup (off by default) | **Implemented** | Phase 3 |
 | AI relevance scoring, classification, and editorial briefings (Ollama / OpenAI) | Planned | Phase 4 |
 | Scheduled daily/weekly edition composition and EPUB / TXT export | Planned | Phase 5 |
 | Automated ElevenReader publication delivery | Planned | Phase 6 |
 | Multi-profile schedules, per-source rules, and advanced automation | Planned | Phase 7 |
 
-> **Note on Current Scope**: Phases 1 and 2 are complete. Phase 3 article search, feed tags, and source-priority ordering are implemented. Article retention policies remain planned. Quire can subscribe to RSS/Atom feeds, poll them automatically or manually, deduplicate entries across feeds, extract and sanitize full article content (with summary fallback), and display articles and fetch diagnostics in the browser. AI summarization (Phase 4), EPUB/TXT edition generation (Phase 5), and ElevenReader delivery (Phase 6) are not yet active.
+> **Note on Current Scope**: Phases 1, 2, and 3 are complete. Quire can search the article library, tag and prioritize feeds, delete old articles after a configurable number of days, subscribe to RSS/Atom feeds, poll them automatically or manually, deduplicate entries across feeds, extract and sanitize full article content (with summary fallback), and display articles and fetch diagnostics in the browser. AI summarization (Phase 4), EPUB/TXT edition generation (Phase 5), and ElevenReader delivery (Phase 6) are not yet active.
 
 > **Note on ElevenReader Integration**: ElevenReader does not currently publish an official public REST API for third-party document uploads. Quire's planned Phase 6 integration will rely on an experimental, undocumented Firebase token refresh and upload workflow unless an official ElevenLabs/ElevenReader API becomes available.
 
@@ -87,6 +87,7 @@ Configuration is resolved in strict priority order: **Environment variables (`QU
 | `QUIRE_FETCH_MAX_ATTEMPTS` | `3` | Active (Phase 2) | Bounded retry attempts for transient HTTP errors (`1..=10`) |
 | `QUIRE_FETCH_RETRY_INITIAL_SECONDS` | `2` | Active (Phase 2) | Initial retry backoff in seconds |
 | `QUIRE_FETCH_RETRY_MAX_SECONDS` | `30` | Active (Phase 2) | Maximum retry backoff in seconds |
+| `QUIRE_ARTICLE_RETENTION_DAYS` | `0` (keep forever) | Active (Phase 3) | Permanently delete articles this many days after discovery (`0..=3650`), except those used in an edition or waiting for extraction |
 | `QUIRE_AI_PROVIDER` | *(empty)* | Reserved (Phase 4) | LLM provider (`ollama`, `openai`, `openrouter`) |
 | `QUIRE_AI_BASE_URL` | *(empty)* | Reserved (Phase 4) | Base URL for OpenAI-compatible or Ollama server |
 | `QUIRE_AI_MODEL` | *(empty)* | Reserved (Phase 4) | Model identifier for scoring and summarization |

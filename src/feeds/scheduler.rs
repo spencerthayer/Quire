@@ -12,7 +12,8 @@ use tracing::{error, info, warn};
 use crate::articles::extractor::{ExtractionResult, fetch_and_extract_article_cancellable};
 use crate::articles::{
     self, ClaimedExtractionJob, claim_next_extraction_job, complete_extraction_job,
-    enqueue_manual_article_extraction, recover_interrupted_extractions, release_extraction_job,
+    enqueue_manual_article_extraction, prune_expired_articles, recover_interrupted_extractions,
+    release_extraction_job,
 };
 use crate::config::{AppConfig, RuntimeIngestionConfig};
 use crate::db;
@@ -27,6 +28,8 @@ use crate::feeds::{
     get_feed_by_id, mark_all_enabled_feeds_manual_fetch_due, mark_feed_manual_fetch_due,
     recover_interrupted_fetches, release_feed_fetch_run, try_claim_feed_fetch,
 };
+
+const RETENTION_INTERVAL: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManualTriggerOutcome {
@@ -299,9 +302,44 @@ impl IngestionCoordinator {
         Ok((feeds_executed, extractions_executed))
     }
 
-    /// Spawn the two independent, coordinator-owned dispatchers (Revision 2 §2.3):
+    /// Delete articles older than the configured retention, in small transactions.
+    /// The setting is re-read before every batch, so turning retention off stops an
+    /// ongoing cleanup.
+    pub async fn run_retention_cleanup(&self) -> AppResult<usize> {
+        let mut total = 0usize;
+        while !*self.shutdown_tx.borrow() {
+            let days = self.load_runtime_config().await?.article_retention_days;
+            let deleted = prune_expired_articles(&self.pool, days).await?;
+            if deleted == 0 {
+                break;
+            }
+            total += deleted;
+        }
+        if total > 0 {
+            info!(deleted = total, "Article retention cleanup finished");
+        }
+        Ok(total)
+    }
+
+    async fn run_retention_loop(&self) -> bool {
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        while !*shutdown_rx.borrow() {
+            if let Err(err) = self.run_retention_cleanup().await {
+                warn!(error = ?err, "Article retention cleanup failed");
+            }
+            tokio::select! {
+                _ = shutdown_rx.changed() => {}
+                _ = self.wake_notify.notified() => {}
+                _ = tokio::time::sleep(RETENTION_INTERVAL) => {}
+            }
+        }
+        true
+    }
+
+    /// Spawn the independent, coordinator-owned background loops (Revision 2 §2.3):
     /// 1. Feed dispatcher loop
     /// 2. Extraction dispatcher loop
+    /// 3. Article retention loop (startup, hourly, and on `notify_workers()`)
     ///
     /// Both dispatchers poll every `poll_interval` (default 5s) or wake immediately
     /// on `notify_workers()`, re-read runtime concurrency limits before every claim,
@@ -310,6 +348,7 @@ impl IngestionCoordinator {
     pub fn spawn_background_loop(&self, poll_interval: Duration) -> JoinHandle<bool> {
         let feed_coord = self.clone();
         let extract_coord = self.clone();
+        let retention_coord = self.clone();
         let poll = poll_interval.min(Duration::from_secs(5));
 
         tokio::spawn(async move {
@@ -325,10 +364,14 @@ impl IngestionCoordinator {
                     async move { extract_coord.run_extraction_dispatcher_loop(poll).await },
                 );
 
-            let (f_res, e_res) = tokio::join!(feed_handle, extract_handle);
+            let retention_handle =
+                tokio::spawn(async move { retention_coord.run_retention_loop().await });
+
+            let (f_res, e_res, r_res) = tokio::join!(feed_handle, extract_handle, retention_handle);
             let f_clean = f_res.unwrap_or(false);
             let e_clean = e_res.unwrap_or(false);
-            let clean = f_clean && e_clean;
+            let r_clean = r_res.unwrap_or(false);
+            let clean = f_clean && e_clean && r_clean;
 
             if clean {
                 info!("scheduler_stopped");

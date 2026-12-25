@@ -173,6 +173,22 @@ fn test_config_defaults_validation_and_env_precedence() {
     assert_eq!(cfg.max_feed_response_bytes, 10 * 1024 * 1024);
     assert_eq!(cfg.max_article_response_bytes, 15 * 1024 * 1024);
     assert_eq!(cfg.max_feed_entries, 200);
+    assert_eq!(cfg.article_retention_days, 0);
+    let retention_env = |days: &str| {
+        AppConfig::from_map(&HashMap::from([(
+            "QUIRE_ARTICLE_RETENTION_DAYS".to_string(),
+            days.to_string(),
+        )]))
+    };
+    assert!(retention_env("3651").is_err());
+    let db_override = HashMap::from([("article_retention_days".to_string(), "7".to_string())]);
+    assert_eq!(
+        retention_env("90")
+            .unwrap()
+            .resolve_runtime_ingestion(&db_override)
+            .article_retention_days,
+        90
+    );
     assert_eq!(cfg.fetch_max_attempts, 3);
     assert!(cfg.ai_api_key.is_none());
     assert!(cfg.elevenreader_refresh_token.is_none());

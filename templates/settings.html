@@ -152,6 +152,14 @@
                 {% endif %}
             </div>
             <div class="form-group">
+                <label for="article_retention_days">Article Retention Days (<span class="mono">QUIRE_ARTICLE_RETENTION_DAYS</span>)</label>
+                <input id="article_retention_days" name="article_retention_days" type="number" min="0" max="3650" value="{{ form_article_retention_days }}" aria-describedby="article_retention_days_help" {% if article_retention_days_locked %}disabled{% endif %}>
+                <div class="form-help" id="article_retention_days_help">0 keeps articles forever. Any other value permanently deletes older articles as soon as it is saved, except those used in an edition or waiting for extraction.</div>
+                {% if article_retention_days_locked %}
+                <div class="form-help">Locked by environment variable <span class="mono">QUIRE_ARTICLE_RETENTION_DAYS</span>.</div>
+                {% endif %}
+            </div>
+            <div class="form-group">
                 <label for="ai_provider">AI Provider (<span class="mono">QUIRE_AI_PROVIDER</span>)</label>
                 <input id="ai_provider" name="ai_provider" type="text" value="{{ form_ai_provider }}" {% if ai_provider_locked %}disabled{% endif %} placeholder="ollama / openai / openrouter">
                 {% if ai_provider_locked %}

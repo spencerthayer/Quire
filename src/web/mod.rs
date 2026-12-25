@@ -19,7 +19,8 @@ use crate::articles::{
 use crate::config::{
     AppConfig, ConfigSource, ResolvedSetting, format_timestamp_for_tz, parse_bool_setting,
     validate_concurrency, validate_fetch_interval_minutes, validate_max_attempts,
-    validate_max_entries, validate_max_response_bytes, validate_timeout_seconds, validate_timezone,
+    validate_max_entries, validate_max_response_bytes, validate_retention_days,
+    validate_timeout_seconds, validate_timezone,
 };
 use crate::db::{self, DashboardCounts, DbHealth};
 use crate::editions::{self, EditionRow};
@@ -1002,6 +1003,8 @@ struct SettingsTemplate {
     max_feed_entries_locked: bool,
     form_fetch_max_attempts: String,
     fetch_max_attempts_locked: bool,
+    form_article_retention_days: String,
+    article_retention_days_locked: bool,
     form_ai_provider: String,
     ai_provider_locked: bool,
     form_ai_base_url: String,
@@ -1049,6 +1052,8 @@ pub struct SettingsFormPayload {
     pub max_feed_entries: Option<String>,
     #[serde(default)]
     pub fetch_max_attempts: Option<String>,
+    #[serde(default)]
+    pub article_retention_days: Option<String>,
     #[serde(default)]
     pub ai_provider: Option<String>,
     #[serde(default)]
@@ -1120,6 +1125,11 @@ async fn update_settings_handler(
             &form.fetch_max_attempts,
             state.config.fetch_max_attempts_source,
             "QUIRE_FETCH_MAX_ATTEMPTS",
+        ),
+        (
+            &form.article_retention_days,
+            state.config.article_retention_days_source,
+            "QUIRE_ARTICLE_RETENTION_DAYS",
         ),
         (
             &form.ai_provider,
@@ -1335,6 +1345,23 @@ async fn update_settings_handler(
         }
     }
 
+    if state.config.article_retention_days_source != ConfigSource::Environment
+        && let Some(days) = &form.article_retention_days
+    {
+        let trimmed = days.trim();
+        if !trimmed.is_empty() {
+            match validate_retention_days(trimmed, "Article Retention") {
+                Ok(v) => updates.push(("article_retention_days", v.to_string())),
+                Err(AppError::Validation(err)) => {
+                    return render_settings_error(&state, form.csrf_token, err).await;
+                }
+                Err(other) => return Err(other),
+            }
+        } else {
+            updates.push(("article_retention_days", String::new()));
+        }
+    }
+
     if state.config.ai_provider_source != ConfigSource::Environment
         && let Some(prov) = &form.ai_provider
     {
@@ -1452,6 +1479,9 @@ fn build_settings_template(
         max_feed_entries_locked: config.max_feed_entries_source == ConfigSource::Environment,
         form_fetch_max_attempts: find_val("fetch_max_attempts"),
         fetch_max_attempts_locked: config.fetch_max_attempts_source == ConfigSource::Environment,
+        form_article_retention_days: find_val("article_retention_days"),
+        article_retention_days_locked: config.article_retention_days_source
+            == ConfigSource::Environment,
         form_ai_provider: find_val("ai_provider"),
         ai_provider_locked: config.ai_provider_source == ConfigSource::Environment,
         form_ai_base_url: find_val("ai_base_url"),
