@@ -11,36 +11,114 @@ permissions:
   contents: read
   packages: write
 
+# One publish at a time per branch or tag, so an older commit cannot finish last and take `latest`.
+concurrency:
+  group: publish-container-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
-  REGISTRY: ghcr.io
+  IMAGE: ghcr.io/${{ github.repository_owner }}/quire
 
 jobs:
-  publish:
-    name: Build and Push Multi-Arch Image (GHCR)
-    runs-on: ubuntu-latest
-    if: github.event_name != 'pull_request'
+  build:
+    name: Build and Test Image (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    outputs:
+      digest-amd64: ${{ steps.push.outputs.digest-amd64 }}
+      digest-arm64: ${{ steps.push.outputs.digest-arm64 }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: actions/checkout@v7
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
-          registry: ${{ env.REGISTRY }}
+          registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract Docker metadata and tags
+      - name: Extract image labels
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
-          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/quire
+          images: ${{ env.IMAGE }}
+
+      - name: Build image
+        env:
+          LABELS: ${{ steps.meta.outputs.labels }}
+        run: |
+          printf '%s\n' "$LABELS" > "$RUNNER_TEMP/labels"
+          args=()
+          while IFS= read -r label; do
+            [ -z "$label" ] || args+=(--label "$label")
+          done < "$RUNNER_TEMP/labels"
+          docker buildx build "${args[@]}" --load --tag quire:test .
+
+      - name: Check that the image starts
+        run: |
+          docker run --detach --name quire-test quire:test
+          for _ in $(seq 30); do
+            if docker exec quire-test /app/quire healthcheck; then exit 0; fi
+            sleep 1
+          done
+          docker logs quire-test
+          exit 1
+
+      # The compiled layers are still in the builder, so a retry only repeats the upload.
+      - name: Push image by digest
+        id: push
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          args=()
+          while IFS= read -r label; do
+            [ -z "$label" ] || args+=(--label "$label")
+          done < "$RUNNER_TEMP/labels"
+          for attempt in 1 2 3 4 5; do
+            if docker buildx build "${args[@]}" \
+              --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true" \
+              --metadata-file "$RUNNER_TEMP/metadata.json" .; then
+              digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/metadata.json")
+              echo "digest-$ARCH=$digest" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::warning::Push attempt $attempt failed."
+            sleep $((attempt * 15))
+          done
+          exit 1
+
+  publish:
+    name: Publish Multi-Arch Image (GHCR)
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract image tags
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
           tags: |
             type=sha,prefix=sha-,format=long
             type=sha,prefix=,format=short
@@ -49,14 +127,21 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest,enable={{is_default_branch}}
 
-      - name: Build and push container image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ./Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+      - name: Tag both platforms as one image
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          AMD64: ${{ needs.build.outputs.digest-amd64 }}
+          ARM64: ${{ needs.build.outputs.digest-arm64 }}
+        run: |
+          args=()
+          while IFS= read -r tag; do
+            [ -z "$tag" ] || args+=(--tag "$tag")
+          done <<< "$TAGS"
+          for attempt in 1 2 3 4 5; do
+            if docker buildx imagetools create "${args[@]}" "$IMAGE@$AMD64" "$IMAGE@$ARM64"; then
+              exit 0
+            fi
+            echo "::warning::Tagging attempt $attempt failed."
+            sleep $((attempt * 15))
+          done
+          exit 1
