@@ -1,3 +1,7 @@
+mod activity;
+mod login;
+mod profiles;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -26,11 +30,13 @@ use crate::config::{
 };
 use crate::db::{self, DashboardCounts, DbHealth};
 use crate::delivery;
-use crate::editions::{self, EditionRow, EditionSettings};
+use crate::editions::profiles::{self as edition_profiles, Profile};
+use crate::editions::{self, EditionRow};
 use crate::error::{AppError, AppResult};
+use crate::feeds::rules::FeedRules;
 use crate::feeds::scheduler::{IngestionCoordinator, ManualTriggerOutcome};
 use crate::feeds::validation::HostResolver;
-use crate::feeds::{self, Feed, FeedFetchRun, NewFeedInput, UpdateFeedInput};
+use crate::feeds::{self, Feed, FeedFetchRun, NewFeedInput};
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const CSRF_COOKIE_NAME: &str = "quire_csrf";
@@ -70,7 +76,8 @@ impl AppState {
 }
 
 pub fn create_router(state: AppState) -> Router {
-    Router::new()
+    let login = state.config.login.clone();
+    let router = Router::new()
         .route("/", get(dashboard_page))
         .route("/health", get(health_handler))
         .route("/feeds", get(feeds_page).post(create_feed_handler))
@@ -94,12 +101,18 @@ pub fn create_router(state: AppState) -> Router {
         .route("/editions", get(editions_page).post(create_edition_handler))
         .route("/editions/{id}/{format}", get(download_edition_handler))
         .route("/editions/{id}/deliver", post(deliver_edition_handler))
+        .merge(profiles::routes())
+        .merge(activity::routes())
         .route(
             "/settings",
             get(settings_page).post(update_settings_handler),
         )
         .nest_service("/static", ServeDir::new("static"))
-        .with_state(state)
+        .with_state(state);
+    match login {
+        Some((name, password)) => login::protect(router, &name, &password),
+        None => router,
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -259,6 +272,8 @@ struct FeedsTemplate {
     form_fetch_interval: String,
     form_max_entries: String,
     form_enabled: bool,
+    rules: FeedRules,
+    form_min_words: String,
 }
 
 fn map_feed_views(feeds: Vec<Feed>, tz: &str) -> (Vec<FeedRowView>, bool) {
@@ -325,6 +340,8 @@ async fn feeds_page(
         form_fetch_interval: String::new(),
         form_max_entries: String::new(),
         form_enabled: true,
+        rules: FeedRules::default(),
+        form_min_words: "0".to_string(),
     };
     render_html(tpl, set_cookie)
 }
@@ -348,6 +365,59 @@ pub struct FeedFormPayload {
     pub max_entries_override: String,
     #[serde(default)]
     pub enabled: Option<String>,
+    #[serde(default)]
+    pub allow_keywords: String,
+    #[serde(default)]
+    pub block_keywords: String,
+    #[serde(default)]
+    pub min_words: String,
+    #[serde(default)]
+    pub use_feed_text: Option<String>,
+    #[serde(default)]
+    pub content_selector: String,
+}
+
+impl FeedFormPayload {
+    fn is_enabled(&self) -> bool {
+        matches!(self.enabled.as_deref(), Some("true" | "on"))
+    }
+
+    /// The rules as entered, without the minimum length, which may not be a number.
+    fn rules(&self) -> FeedRules {
+        FeedRules {
+            allow_keywords: self.allow_keywords.clone(),
+            block_keywords: self.block_keywords.clone(),
+            min_words: 0,
+            use_feed_text: self.use_feed_text.is_some(),
+            content_selector: self.content_selector.clone(),
+        }
+    }
+
+    fn input(&self) -> AppResult<NewFeedInput> {
+        Ok(NewFeedInput {
+            name: self.name.clone(),
+            feed_url: self.feed_url.clone(),
+            website_url: Some(self.website_url.clone()),
+            description: Some(self.description.clone()),
+            tags: self.tags.clone(),
+            source_priority: parse_optional_i64_field(&self.source_priority, "Source priority")?
+                .unwrap_or(0),
+            enabled: self.is_enabled(),
+            fetch_interval_minutes: parse_optional_i64_field(
+                &self.fetch_interval_minutes,
+                "Fetch interval",
+            )?,
+            max_entries_override: parse_optional_i64_field(
+                &self.max_entries_override,
+                "Max entries override",
+            )?,
+            rules: FeedRules {
+                min_words: parse_optional_i64_field(&self.min_words, "Minimum length")?
+                    .unwrap_or(0),
+                ..self.rules()
+            },
+        })
+    }
 }
 
 fn parse_optional_i64_field(raw: &str, label: &str) -> AppResult<Option<i64>> {
@@ -368,29 +438,9 @@ async fn create_feed_handler(
 ) -> AppResult<Response> {
     verify_csrf(&headers, &form.csrf_token)?;
 
-    let enabled = form.enabled.as_deref() == Some("true") || form.enabled.as_deref() == Some("on");
-
-    let interval_res = parse_optional_i64_field(&form.fetch_interval_minutes, "Fetch interval");
-    let max_entries_res =
-        parse_optional_i64_field(&form.max_entries_override, "Max entries override");
-    let priority_res = parse_optional_i64_field(&form.source_priority, "Source priority");
-
-    let create_outcome = match (interval_res, max_entries_res, priority_res) {
-        (Ok(fetch_interval_minutes), Ok(max_entries_override), Ok(source_priority)) => {
-            let input = NewFeedInput {
-                name: form.name.clone(),
-                feed_url: form.feed_url.clone(),
-                website_url: Some(form.website_url.clone()),
-                description: Some(form.description.clone()),
-                tags: form.tags.clone(),
-                source_priority: source_priority.unwrap_or(0),
-                enabled,
-                fetch_interval_minutes,
-                max_entries_override,
-            };
-            feeds::create_feed(&state.db, input).await
-        }
-        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
+    let create_outcome = match form.input() {
+        Ok(input) => feeds::create_feed(&state.db, input).await,
+        Err(err) => Err(err),
     };
 
     match create_outcome {
@@ -409,6 +459,9 @@ async fn create_feed_handler(
                 any_fetch_running,
                 default_interval_minutes: rt_cfg.fetch_interval_minutes,
                 default_max_entries: rt_cfg.max_feed_entries,
+                form_enabled: form.is_enabled(),
+                rules: form.rules(),
+                form_min_words: form.min_words,
                 csrf_token: form.csrf_token,
                 flash_message: None,
                 error_message: Some(err),
@@ -420,7 +473,6 @@ async fn create_feed_handler(
                 form_source_priority: form.source_priority,
                 form_fetch_interval: form.fetch_interval_minutes,
                 form_max_entries: form.max_entries_override,
-                form_enabled: enabled,
             };
             let mut resp = render_html(tpl, None)?;
             *resp.status_mut() = StatusCode::BAD_REQUEST;
@@ -545,6 +597,8 @@ struct FeedEditTemplate {
     form_fetch_interval: String,
     form_max_entries: String,
     form_enabled: bool,
+    rules: FeedRules,
+    form_min_words: String,
 }
 
 async fn edit_feed_page(
@@ -574,6 +628,8 @@ async fn edit_feed_page(
             .map(|v| v.to_string())
             .unwrap_or_default(),
         form_enabled: feed.enabled,
+        form_min_words: feed.rules.min_words.to_string(),
+        rules: feed.rules.clone(),
         feed,
         default_interval_minutes: rt_cfg.fetch_interval_minutes,
         default_max_entries: rt_cfg.max_feed_entries,
@@ -591,28 +647,9 @@ async fn update_feed_handler(
 ) -> AppResult<Response> {
     verify_csrf(&headers, &form.csrf_token)?;
 
-    let enabled = form.enabled.as_deref() == Some("true") || form.enabled.as_deref() == Some("on");
-    let interval_res = parse_optional_i64_field(&form.fetch_interval_minutes, "Fetch interval");
-    let max_entries_res =
-        parse_optional_i64_field(&form.max_entries_override, "Max entries override");
-    let priority_res = parse_optional_i64_field(&form.source_priority, "Source priority");
-
-    let update_outcome = match (interval_res, max_entries_res, priority_res) {
-        (Ok(fetch_interval_minutes), Ok(max_entries_override), Ok(source_priority)) => {
-            let input = UpdateFeedInput {
-                name: form.name.clone(),
-                feed_url: form.feed_url.clone(),
-                website_url: Some(form.website_url.clone()),
-                description: Some(form.description.clone()),
-                tags: form.tags.clone(),
-                source_priority: source_priority.unwrap_or(0),
-                enabled,
-                fetch_interval_minutes,
-                max_entries_override,
-            };
-            feeds::update_feed(&state.db, id, input).await
-        }
-        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
+    let update_outcome = match form.input() {
+        Ok(input) => feeds::update_feed(&state.db, id, input).await,
+        Err(err) => Err(err),
     };
 
     match update_outcome {
@@ -629,6 +666,9 @@ async fn update_feed_handler(
                 feed,
                 default_interval_minutes: rt_cfg.fetch_interval_minutes,
                 default_max_entries: rt_cfg.max_feed_entries,
+                form_enabled: form.is_enabled(),
+                rules: form.rules(),
+                form_min_words: form.min_words,
                 csrf_token: form.csrf_token,
                 error_message: Some(err),
                 form_name: form.name,
@@ -639,7 +679,6 @@ async fn update_feed_handler(
                 form_source_priority: form.source_priority,
                 form_fetch_interval: form.fetch_interval_minutes,
                 form_max_entries: form.max_entries_override,
-                form_enabled: enabled,
             };
             let mut resp = render_html(tpl, None)?;
             *resp.status_mut() = StatusCode::BAD_REQUEST;
@@ -1111,7 +1150,7 @@ struct EditionsTemplate {
     app_version: &'static str,
     active_nav: &'static str,
     editions: Vec<EditionRow>,
-    schedule: String,
+    profiles: Vec<Profile>,
     delivery_ready: bool,
     ai_ready: bool,
     csrf_token: String,
@@ -1125,20 +1164,11 @@ async fn editions_page(
 ) -> AppResult<Response> {
     let (csrf_token, set_cookie) = ensure_csrf_token(&headers);
     let db_settings = db::get_all_settings(&state.db).await?;
-    let settings = EditionSettings::resolve(&state.config, &db_settings);
-    let time = settings.time.format("%H:%M");
-    let day = settings.weekday;
-    let schedule = match (settings.daily, settings.weekly) {
-        (true, true) => format!("Built daily at {time}, and weekly on {day} at {time}."),
-        (true, false) => format!("Built daily at {time}."),
-        (false, true) => format!("Built weekly on {day} at {time}."),
-        (false, false) => "No schedule is set.".to_string(),
-    };
     let tpl = EditionsTemplate {
         app_version: APP_VERSION,
         active_nav: "editions",
         editions: editions::list_editions(&state.db, 50).await?,
-        schedule,
+        profiles: edition_profiles::list_profiles(&state.db).await?,
         delivery_ready: state.config.elevenreader_refresh_token.is_some(),
         ai_ready: AiSettings::resolve(&state.config, &db_settings)
             .endpoint
@@ -1153,6 +1183,9 @@ async fn editions_page(
 struct EditionFormPayload {
     csrf_token: String,
     days: u32,
+    /// 0 builds without a profile.
+    #[serde(default)]
+    profile_id: i64,
     #[serde(default)]
     include_briefing: bool,
 }
@@ -1169,9 +1202,18 @@ async fn create_edition_handler(
         ));
     }
     let db_settings = db::get_all_settings(&state.db).await?;
-    let settings = EditionSettings::resolve(&state.config, &db_settings);
-    editions::enqueue_manual_edition(&state.db, &settings, form.days, form.include_briefing)
-        .await?;
+    let profile = match form.profile_id {
+        0 => Profile::default(),
+        id => edition_profiles::get_profile(&state.db, id).await?,
+    };
+    editions::enqueue_manual_edition(
+        &state.db,
+        state.config.edition_timezone(&db_settings),
+        &profile,
+        form.days,
+        form.include_briefing,
+    )
+    .await?;
     state.coordinator.notify_workers();
     Ok(Redirect::to("/editions?msg=edition_queued").into_response())
 }
@@ -1711,14 +1753,14 @@ fn build_settings_template(
                 options("ai_"),
             ),
             (
-                "Editions",
-                "Editions contain full-text articles only. Summary-only articles are left out.",
-                options("edition_"),
-            ),
-            (
                 "ElevenReader (Experimental)",
                 "Uses an unofficial ElevenReader API that can stop working at any time. The sign-in token can only be set with QUIRE_ELEVENREADER_REFRESH_TOKEN.",
                 options("elevenreader_"),
+            ),
+            (
+                "Notifications",
+                "Sent to the address in QUIRE_NOTIFY_URL. Send a test from the Activity page.",
+                options("notify_"),
             ),
         ],
         settings: resolved,
@@ -1760,6 +1802,11 @@ fn map_flash_code(code: Option<&str>) -> Option<String> {
             Some("This edition was already sent or is being sent.".to_string())
         }
         Some("settings_saved") => Some("Database settings saved.".to_string()),
+        Some("profile_saved") => Some("Profile saved.".to_string()),
+        Some("profile_deleted") => Some("Profile deleted. Its editions are kept.".to_string()),
+        Some("test_queued") => {
+            Some("Test notification queued. Refresh this page in a moment.".to_string())
+        }
         _ => None,
     }
 }

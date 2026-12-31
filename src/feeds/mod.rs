@@ -1,5 +1,6 @@
 pub mod fetcher;
 pub mod parser;
+pub mod rules;
 pub mod scheduler;
 pub mod validation;
 
@@ -14,7 +15,9 @@ use crate::articles::persist_discovered_entries_in_tx;
 use crate::config::{DEFAULT_FETCH_MAX_INTERVAL_MINUTES, DEFAULT_FETCH_MIN_INTERVAL_MINUTES};
 use crate::db::with_write_retry;
 use crate::error::{AppError, AppResult};
+use crate::events;
 use crate::feeds::parser::{NormalizedFeedEntry, ParsedFeedMetadata};
+use crate::feeds::rules::FeedRules;
 pub use crate::feeds::validation::validate_http_url;
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -50,6 +53,8 @@ pub struct Feed {
     pub feed_language: Option<String>,
     pub feed_updated_at: Option<String>,
     pub article_count: i64,
+    #[sqlx(flatten)]
+    pub rules: FeedRules,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -84,20 +89,10 @@ pub struct NewFeedInput {
     pub enabled: bool,
     pub fetch_interval_minutes: Option<i64>,
     pub max_entries_override: Option<i64>,
+    pub rules: FeedRules,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct UpdateFeedInput {
-    pub name: String,
-    pub feed_url: String,
-    pub website_url: Option<String>,
-    pub description: Option<String>,
-    pub tags: String,
-    pub source_priority: i64,
-    pub enabled: bool,
-    pub fetch_interval_minutes: Option<i64>,
-    pub max_entries_override: Option<i64>,
-}
+pub type UpdateFeedInput = NewFeedInput;
 
 const FEED_SELECT_SQL: &str = "
     SELECT
@@ -131,6 +126,11 @@ const FEED_SELECT_SQL: &str = "
         f.manual_requested_at,
         f.feed_language,
         f.feed_updated_at,
+        f.allow_keywords,
+        f.block_keywords,
+        f.min_words,
+        f.use_feed_text,
+        f.content_selector,
         (
             SELECT COUNT(*)
             FROM article_feed_sources afs
@@ -170,7 +170,7 @@ fn normalize_optional_description(desc: Option<&str>) -> AppResult<Option<String
     Ok(Some(trimmed.to_string()))
 }
 
-fn normalize_tags(tags: &str) -> AppResult<String> {
+pub(crate) fn normalize_tags(tags: &str) -> AppResult<String> {
     if tags.chars().count() > 500 {
         return Err(AppError::Validation(
             "Feed tags must not exceed 500 characters.".to_string(),
@@ -255,6 +255,7 @@ pub async fn create_feed(pool: &SqlitePool, input: NewFeedInput) -> AppResult<Fe
     let source_priority = validate_source_priority(input.source_priority)?;
     let fetch_interval_minutes = validate_optional_interval(input.fetch_interval_minutes)?;
     let max_entries_override = validate_optional_max_entries(input.max_entries_override)?;
+    let rules = input.rules.normalized()?;
     let enabled_int: i64 = if input.enabled { 1 } else { 0 };
     let next_scheduled = if input.enabled {
         Some(Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true))
@@ -274,9 +275,14 @@ pub async fn create_feed(pool: &SqlitePool, input: NewFeedInput) -> AppResult<Fe
             enabled,
             fetch_interval_minutes,
             max_entries_override,
-            next_scheduled_fetch_at
+            next_scheduled_fetch_at,
+            allow_keywords,
+            block_keywords,
+            min_words,
+            use_feed_text,
+            content_selector
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&name)
     .bind(&feed_url)
@@ -288,6 +294,11 @@ pub async fn create_feed(pool: &SqlitePool, input: NewFeedInput) -> AppResult<Fe
     .bind(fetch_interval_minutes)
     .bind(max_entries_override)
     .bind(&next_scheduled)
+    .bind(&rules.allow_keywords)
+    .bind(&rules.block_keywords)
+    .bind(rules.min_words)
+    .bind(rules.use_feed_text)
+    .bind(&rules.content_selector)
     .execute(&mut *tx)
     .await;
 
@@ -316,10 +327,15 @@ pub async fn update_feed(pool: &SqlitePool, id: i64, input: UpdateFeedInput) -> 
     let source_priority = validate_source_priority(input.source_priority)?;
     let fetch_interval_minutes = validate_optional_interval(input.fetch_interval_minutes)?;
     let max_entries_override = validate_optional_max_entries(input.max_entries_override)?;
+    let rules = input.rules.normalized()?;
     let enabled_int: i64 = if input.enabled { 1 } else { 0 };
 
     // Recompute `next_scheduled_fetch_at` when a feed's interval override changes (QUA-021)
     let existing = get_feed_by_id(pool, id).await?;
+    // The next fetch must return all entries again, or newly accepted ones stay hidden
+    // behind HTTP 304.
+    let refetch = existing.rules.allow_keywords != rules.allow_keywords
+        || existing.rules.block_keywords != rules.block_keywords;
     let recomputed_next = if !input.enabled {
         existing.next_scheduled_fetch_at.clone()
     } else if existing.fetch_interval_minutes != fetch_interval_minutes {
@@ -361,6 +377,13 @@ pub async fn update_feed(pool: &SqlitePool, id: i64, input: UpdateFeedInput) -> 
              fetch_interval_minutes = ?,
              max_entries_override = ?,
              next_scheduled_fetch_at = ?,
+             allow_keywords = ?,
+             block_keywords = ?,
+             min_words = ?,
+             use_feed_text = ?,
+             content_selector = ?,
+             etag = CASE WHEN ? THEN NULL ELSE etag END,
+             last_modified = CASE WHEN ? THEN NULL ELSE last_modified END,
              updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
          WHERE id = ?",
     )
@@ -374,6 +397,13 @@ pub async fn update_feed(pool: &SqlitePool, id: i64, input: UpdateFeedInput) -> 
     .bind(fetch_interval_minutes)
     .bind(max_entries_override)
     .bind(&recomputed_next)
+    .bind(&rules.allow_keywords)
+    .bind(&rules.block_keywords)
+    .bind(rules.min_words)
+    .bind(rules.use_feed_text)
+    .bind(&rules.content_selector)
+    .bind(refetch)
+    .bind(refetch)
     .bind(id)
     .execute(&mut *tx)
     .await;
@@ -926,6 +956,14 @@ pub async fn complete_feed_fetch_run(
                     "Feed ownership changed during completion.".to_string(),
                 ));
             }
+            events::record_feed_health(
+                &mut *tx,
+                &feed.name,
+                feed.consecutive_failures,
+                consecutive_failures,
+                upd.error_message.as_deref(),
+            )
+            .await?;
 
             sqlx::query(
                 "UPDATE feed_fetch_runs
@@ -1060,6 +1098,14 @@ pub async fn release_feed_fetch_run(
             if res.rows_affected() == 0 {
                 return Ok(false);
             }
+            events::record_feed_health(
+                &mut *tx,
+                &feed.name,
+                feed.consecutive_failures,
+                consecutive_failures,
+                Some(&err_msg),
+            )
+            .await?;
 
             sqlx::query(
                 "UPDATE feed_fetch_runs

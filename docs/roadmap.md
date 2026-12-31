@@ -1,6 +1,6 @@
 # Quire Development Roadmap
 
-This roadmap organizes Quire's development into seven incremental phases, distinguishing **required core features** from **optional enhancements** in each phase.
+This roadmap organizes Quire's development into eight incremental phases, distinguishing **required core features** from **optional enhancements** in each phase.
 
 ---
 
@@ -119,11 +119,23 @@ Deliver generated publications automatically to ElevenReader for text-to-speech 
 Expand Quire with multi-profile workflows, editorial rules, and additional delivery targets.
 
 ### Required Features
-* [ ] Multiple publication profiles (for example, a weekday morning tech briefing and a weekend long-form digest).
-* [ ] Per-source filtering rules (keyword allow/block lists, minimum length thresholds, extraction overrides).
-* [ ] Delivery history audit log and operational notification hooks.
+* [x] Multiple publication profiles (for example, a weekday morning tech briefing and a weekend long-form digest).
+* [x] Per-source filtering rules (keyword allow/block lists, minimum length thresholds, extraction overrides).
+* [x] Delivery history audit log and operational notification hooks.
 
 ### Optional Enhancements
 * [ ] SMTP / Send-to-Kindle email delivery adapter.
-* [ ] Webhook / ntfy push notifications on edition completion or pipeline errors.
-* [ ] Built-in optional HTTP authentication middleware for environments without an external authenticating reverse proxy.
+* [x] Webhook / ntfy push notifications on edition completion or pipeline errors.
+* [x] Built-in optional HTTP authentication middleware for environments without an external authenticating reverse proxy.
+
+---
+
+## Phase 8 — Testing & QA
+
+Prove the finished pipeline under real conditions before relying on it.
+
+### Required Features
+* [ ] One real ElevenReader delivery, including the retry and duplicate rules.
+* [ ] Browser QA of every page, including Profiles, Activity, feed rules, and the login.
+* [ ] Several days of unattended operation with real feeds, scheduled profiles, and notifications.
+* [ ] Upgrade of an existing database through all migrations, and restore from a backup.

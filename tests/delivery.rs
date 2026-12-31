@@ -14,6 +14,7 @@ use http_body_util::BodyExt;
 use quire::config::{AppConfig, SecretString};
 use quire::db;
 use quire::delivery::elevenreader::ElevenReader;
+use quire::editions::profiles::{Profile, save_profile};
 use quire::editions::{self, EditionRow};
 use quire::web::{AppState, create_router};
 use serde_json::{Value, json};
@@ -116,8 +117,8 @@ async fn setup_at(overrides: &[(&str, &str)], addr: SocketAddr) -> (TempDir, App
 /// Insert a finished edition together with its files.
 async fn add_edition(st: &AppState) -> i64 {
     let id = sqlx::query(
-        "INSERT INTO editions (title, publication_date, trigger_type, status, output_file_path)
-         VALUES ('Edition', '2026-12-25', 'manual', 'completed', 'x')",
+        "INSERT INTO editions (title, publication_date, status, output_file_path)
+         VALUES ('Edition', '2026-12-25', 'completed', 'x')",
     )
     .execute(&st.db)
     .await
@@ -338,17 +339,19 @@ async fn interrupted_uploads_are_not_repeated() {
 
 #[tokio::test]
 async fn sends_scheduled_editions_only_when_turned_on() {
-    for (auto, token, kind, expected) in [
-        ("true", REFRESH, "daily", "queued"),
-        ("true", REFRESH, "manual", ""),
-        ("false", REFRESH, "daily", ""),
-        ("true", "", "daily", ""),
+    for (deliver, token, scheduled, expected) in [
+        (true, REFRESH, true, "queued"),
+        (true, REFRESH, false, ""),
+        (false, REFRESH, true, ""),
+        (true, "", true, ""),
     ] {
-        let (_tmp, st, _service) = setup(&[
-            ("QUIRE_ELEVENREADER_AUTO", auto),
-            ("QUIRE_ELEVENREADER_REFRESH_TOKEN", token),
-        ])
-        .await;
+        let (_tmp, st, _service) = setup(&[("QUIRE_ELEVENREADER_REFRESH_TOKEN", token)]).await;
+        let profile = Profile {
+            deliver,
+            enabled: false,
+            ..Default::default()
+        };
+        let profile = save_profile(&st.db, &profile).await.unwrap();
         sqlx::query(
             "INSERT INTO articles (canonical_url, title, extracted_content, extracted_content_type)
              VALUES ('https://example.com/a', 'A', '<p>Text</p>', 'html')",
@@ -357,10 +360,12 @@ async fn sends_scheduled_editions_only_when_turned_on() {
         .await
         .unwrap();
         sqlx::query(
-            "INSERT INTO editions (title, publication_date, trigger_type, window_start, window_end)
-             VALUES ('E', '2026-12-25', ?, '2000-01-01T00:00:00Z', '2099-01-01T00:00:00Z')",
+            "INSERT INTO editions
+                 (title, publication_date, scheduled, profile_id, window_start, window_end)
+             VALUES ('E', '2026-12-25', ?, ?, '2000-01-01T00:00:00Z', '2099-01-01T00:00:00Z')",
         )
-        .bind(kind)
+        .bind(scheduled)
+        .bind(profile)
         .execute(&st.db)
         .await
         .unwrap();
@@ -371,7 +376,7 @@ async fn sends_scheduled_editions_only_when_turned_on() {
                 .await
                 .unwrap()
         );
-        assert_eq!(state(&st, 1).await.0, expected, "{auto} {kind}");
+        assert_eq!(state(&st, 1).await.0, expected, "{deliver} {scheduled}");
     }
 }
 

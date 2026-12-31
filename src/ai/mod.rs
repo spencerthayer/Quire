@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, Sqlite, SqlitePool, Transaction};
 use url::Url;
 
-use crate::articles::generate_claim_token;
-use crate::config::{AppConfig, ConfigSource, SecretString, validate_ai_base_url};
+use crate::articles::{LONG_ENOUGH_SQL, generate_claim_token};
+use crate::config::{AppConfig, ConfigSource, SecretString, validate_service_url};
 use crate::db::with_write_retry;
 use crate::error::{AppError, AppResult};
 
@@ -129,9 +129,9 @@ fn resolve_endpoint(
     } else {
         &configured_url
     };
-    let base_url = validate_ai_base_url(base_url).map_err(|e| e.to_string())?;
+    let base_url = validate_service_url(base_url, "AI Base URL").map_err(|e| e.to_string())?;
 
-    // Quire has no login, so anyone who can open Settings can change the base URL. The
+    // The login is optional, so anyone who can open Settings can change the base URL. The
     // key must not follow it to a server they control.
     let api_key = config
         .ai_api_key
@@ -283,7 +283,7 @@ pub async fn claim_next_ai_job(pool: &SqlitePool, auto: bool) -> AppResult<Optio
 
     // Polling must not take the write lock when there is nothing to do.
     let (has_work,): (bool,) = sqlx::query_as(&format!(
-        "SELECT (?2 AND EXISTS ({UNQUEUED_ARTICLES_SQL}))
+        "SELECT (?2 AND EXISTS ({UNQUEUED_ARTICLES_SQL} AND {LONG_ENOUGH_SQL}))
              OR EXISTS (
                  SELECT 1 FROM ai_jobs
                  WHERE status = 'queued'
@@ -304,7 +304,7 @@ pub async fn claim_next_ai_job(pool: &SqlitePool, auto: bool) -> AppResult<Optio
         Box::pin(async move {
             if auto {
                 sqlx::query(&format!(
-                    "INSERT INTO ai_jobs (article_id) {UNQUEUED_ARTICLES_SQL}"
+                    "INSERT INTO ai_jobs (article_id) {UNQUEUED_ARTICLES_SQL} AND {LONG_ENOUGH_SQL}"
                 ))
                 .bind(&cutoff)
                 .execute(&mut **tx)
@@ -432,20 +432,26 @@ pub async fn enqueue_article_analysis(pool: &SqlitePool, article_id: i64) -> App
 
 pub async fn enqueue_briefing(pool: &SqlitePool, window_hours: u32) -> AppResult<i64> {
     with_write_retry(pool, |tx| {
-        Box::pin(enqueue_briefing_in_tx(tx, window_hours))
+        Box::pin(enqueue_briefing_in_tx(tx, window_hours, String::new(), 0))
     })
     .await
 }
 
+/// `tags` and `min_words` limit the articles, as in a publication profile.
 pub async fn enqueue_briefing_in_tx(
     tx: &mut Transaction<'_, Sqlite>,
     window_hours: u32,
+    tags: String,
+    min_words: i64,
 ) -> AppResult<i64> {
-    let id = sqlx::query("INSERT INTO ai_briefings (window_hours) VALUES (?)")
-        .bind(window_hours)
-        .execute(&mut **tx)
-        .await?
-        .last_insert_rowid();
+    let id =
+        sqlx::query("INSERT INTO ai_briefings (window_hours, tags, min_words) VALUES (?, ?, ?)")
+            .bind(window_hours)
+            .bind(tags)
+            .bind(min_words)
+            .execute(&mut **tx)
+            .await?
+            .last_insert_rowid();
     sqlx::query("INSERT INTO ai_jobs (briefing_id, trigger_type) VALUES (?, 'manual')")
         .bind(id)
         .execute(&mut **tx)

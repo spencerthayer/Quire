@@ -56,6 +56,7 @@
                 <div class="form-help">Maximum feed entries processed per fetch (1..=5000).</div>
             </div>
         </div>
+        {% include "_feed_rules.html" %}
         <div class="checkbox-row">
             <input id="enabled" name="enabled" type="checkbox" value="true" {% if form_enabled %}checked{% endif %}>
             <label for="enabled">Enable automatic fetching for this feed</label>

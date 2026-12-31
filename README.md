@@ -33,13 +33,16 @@ Quire is developed in incremental phases (see [`docs/roadmap.md`](docs/roadmap.m
 | AI classification, relevance scoring, summaries, and briefings with spending limits (Ollama / OpenAI-compatible) | **Implemented** | Phase 4 |
 | Daily, weekly, and on-demand editions with EPUB 3 and TXT downloads | **Implemented** | Phase 5 |
 | Delivery of editions to ElevenReader (experimental, unofficial API) | **Implemented** | Phase 6 |
-| Multi-profile schedules, per-source rules, and advanced automation | Planned | Phase 7 |
+| Publication profiles with their own schedule, feeds, and limits | **Implemented** | Phase 7 |
+| Per-feed keyword, length, and extraction rules | **Implemented** | Phase 7 |
+| Activity log, ntfy and webhook notifications, and an optional login | **Implemented** | Phase 7 |
+| Full testing and QA under real conditions | Planned | Phase 8 |
 
-> **Note on Current Scope**: Phases 1 to 6 are complete. Quire can build EPUB and TXT editions on a schedule or on demand, send them to ElevenReader, classify, score, and summarize articles with a local or hosted model, write briefings, search the article library, tag and prioritize feeds, delete old articles after a configurable number of days, subscribe to RSS/Atom feeds, poll them automatically or manually, deduplicate entries across feeds, extract and sanitize full article content (with summary fallback), and display articles and fetch diagnostics in the browser.
+> **Note on Current Scope**: Phases 1 to 7 are complete. Quire can build EPUB and TXT editions from several scheduled profiles or on demand, send them to ElevenReader, send notifications, filter feeds by keyword and length, classify, score, and summarize articles with a local or hosted model, write briefings, search the article library, tag and prioritize feeds, delete old articles after a configurable number of days, subscribe to RSS/Atom feeds, poll them automatically or manually, deduplicate entries across feeds, extract and sanitize full article content (with summary fallback), and display articles and fetch diagnostics in the browser.
 
 > **Note on ElevenReader Integration**: ElevenReader does not currently publish an official public REST API for third-party document uploads. Quire's delivery relies on an experimental, undocumented Firebase token refresh and upload workflow that can stop working at any time.
 
-> **Security Notice**: Quire does not include built-in multiuser login authentication in Phase 2. Deploy Quire only on a trusted private homelab network or behind an authenticating reverse proxy (such as Authelia, Authentik, Pangolin, or Cloudflare Access). Do not expose an unauthenticated Quire instance directly to the public internet.
+> **Security Notice**: Quire has no login until you set `QUIRE_AUTH_USERNAME` and `QUIRE_AUTH_PASSWORD`. They protect every page except `/health`. The login is a single shared account using HTTP Basic, which sends the password with every request, so use it on a trusted private network or behind a reverse proxy with HTTPS. Do not expose Quire directly to the public internet.
 
 > **Single instance**: Exactly one Quire process may use a data directory. Startup takes an exclusive lock on `{QUIRE_DATA_DIR}/quire.lock` and exits if another process holds it. The lock is released when the process exits, including after a crash. `/data` must be local storage. The lock is not reliable on NFS or SMB.
 
@@ -62,6 +65,19 @@ Quire is developed in incremental phases (see [`docs/roadmap.md`](docs/roadmap.m
 
 ---
 
+## Feed Rules
+
+Each feed can have its own rules, on the add and edit forms.
+
+* **Required and blocked keywords**: Checked when an entry is fetched, against its title and the text in the feed. Upper and lower case do not matter, and only whole words match, so `AI` does not match "said". Rejected entries are not stored and count as skipped in the fetch history. An article that another feed also lists is still stored through that feed. After a change, the next fetch looks at all current entries again. Articles that are already stored stay.
+* **Minimum length**: Shorter articles stay in the library but are left out of editions, briefings, and automatic AI analysis. Changes apply immediately. Articles extracted before the upgrade to Phase 7 have no word count and always pass until you refresh them.
+* **Article text selector**: A CSS selector for sites where the wrong text is extracted. If it matches nothing, the text is detected automatically.
+* **Use the text in the feed**: Skips the download, for feeds that contain full articles.
+
+The last two apply to new articles. Click **Retry Extraction / Refresh Content** on an article to apply them to an older one.
+
+---
+
 ## AI Analysis & Briefings
 
 AI is off until it is configured. Set the provider, model, and (for hosted providers) token prices on `/settings` or with `QUIRE_AI_*` variables.
@@ -72,18 +88,19 @@ AI is off until it is configured. Set the provider, model, and (for hosted provi
 * **Ollama in Docker**: Use `http://host.docker.internal:11434` when Ollama runs on the Docker host. Ollama must listen on an address the container can reach (`OLLAMA_HOST=0.0.0.0`).
 * **LM Studio, llama.cpp, vLLM**: Choose `openai`, set the base URL, and enter `0` for both prices.
 * **Privacy**: Headlines and article text are sent to the configured server. Use a local model to keep them on your network.
-* **API key**: Quire has no login, so the key is only sent to the provider's default address or to a base URL set with `QUIRE_AI_BASE_URL`, never to one entered in the browser.
+* **API key**: The key is only sent to the provider's default address or to a base URL set with `QUIRE_AI_BASE_URL`, never to one entered in the browser.
 
 ---
 
 ## Editions
 
-An edition collects articles into one EPUB and one plain-text file for reading or listening. Build one at any time on `/editions`, or turn on daily and weekly editions on `/settings`.
+An edition collects articles into one EPUB and one plain-text file for reading or listening. Build one at any time on `/editions`, or create profiles on `/profiles` that build them on a schedule.
 
+* **Profiles**: Each profile has its own days, time, feeds (chosen by tag), limits, minimum length, briefing, and ElevenReader delivery. For example, a "Morning Tech" profile on weekdays with the tag `technology`, and a "Weekend Reads" profile on Saturday with at least 1200 words. An article can appear in the editions of several profiles. Schedules saved before Phase 7 become profiles automatically.
 * **Selection**: Only articles with full text are used. Articles that AI scored below the minimum relevance are left out, and articles without a score are kept. Each feed and each edition has a maximum number of articles.
 * **Order**: Highest relevance first (articles without a score count as 50), then feed priority, then newest.
 * **Contents**: A "Quick Skim" list of all articles with links and AI summaries, an optional AI briefing, then the articles. The TXT file contains no web addresses, so it can be read aloud.
-* **Schedule**: Each scheduled edition covers the time since the last finished one of its kind. If Quire was off at the scheduled time, it builds the edition when it starts again. It waits up to 30 minutes for articles that are still being extracted or analyzed.
+* **Schedule**: Each scheduled edition covers the time since the last finished one of its profile. If Quire was off at the scheduled time, it builds the edition when it starts again. It waits up to 30 minutes for articles that are still being extracted or analyzed.
 * **Storage**: Files are kept in `/data/editions`. Quire never deletes editions, and the retention policy keeps the articles in them.
 
 ---
@@ -99,11 +116,24 @@ Quire can upload editions to your ElevenReader library. ElevenLabs offers no off
    ```
 
 2. Set the result as `QUIRE_ELEVENREADER_REFRESH_TOKEN` and restart Quire. The token gives full access to your ElevenReader account, so treat it like a password. Quire never stores or displays it.
-3. Click **Send** next to an edition on `/editions`, or turn on **Send Scheduled Editions** in Settings.
+3. Click **Send** next to an edition on `/editions`, or turn on **Send to ElevenReader when ready** in a profile.
 
 * **Retries**: When ElevenReader is unreachable or busy, Quire tries up to 6 times over about 2.5 hours. If an upload breaks off and may have arrived, Quire does not repeat it, because that could create a duplicate. Check your library, then click **Try Again** if it is missing.
 * **Limits**: ElevenReader accepts files of up to 500 pages. Lower the maximum number of articles if an edition is refused.
 * **Your responsibility**: ElevenReader's terms allow personal, non-commercial use and require that you have the right to upload the content.
+
+---
+
+## Activity & Notifications
+
+`/activity` lists finished and failed editions, every delivery step, and feeds that fail 3 times in a row or work again. The latest 2,000 events are kept.
+
+To receive them as notifications, set `QUIRE_NOTIFY_URL` and restart Quire. Then click **Send Test Notification** on `/activity`.
+
+* **ntfy**: Use the address of a topic, such as `https://ntfy.sh/your-secret-topic`. On ntfy.sh, anyone who knows the topic name can read it. Set `QUIRE_NOTIFY_TOKEN` for a protected topic.
+* **Webhook**: Choose the JSON format. Quire sends a `POST` with `event`, `failure`, `title`, `message`, `edition_id`, and `created_at`.
+* **Volume**: Choose **Problems only** in Settings to skip finished and sent editions.
+* **Retries**: When the server is unreachable or busy, Quire tries up to 6 times over about 30 minutes. Events from before notifications were set up are not sent.
 
 ---
 
@@ -143,17 +173,14 @@ Configuration is resolved in strict priority order: **Environment variables (`QU
 | `QUIRE_AI_OUTPUT_PRICE` | *(empty)*; `0` for Ollama | Active (Phase 4) | US dollars per million output tokens |
 | `QUIRE_AI_DAILY_BUDGET_USD` | `1` | Active (Phase 4) | Daily spending limit (UTC); `0` allows only free models |
 | `QUIRE_AI_MONTHLY_BUDGET_USD` | `10` | Active (Phase 4) | Monthly spending limit (UTC); `0` allows only free models |
-| `QUIRE_EDITION_DAILY_ENABLED` | `false` | Active (Phase 5) | Build an edition every day |
-| `QUIRE_EDITION_WEEKLY_ENABLED` | `false` | Active (Phase 5) | Build an edition once a week |
-| `QUIRE_EDITION_TIME` | `06:00` | Active (Phase 5) | 24-hour build time in the application timezone |
-| `QUIRE_EDITION_WEEKDAY` | `sunday` | Active (Phase 5) | Day of the weekly edition |
-| `QUIRE_EDITION_MAX_ARTICLES` | `20` | Active (Phase 5) | Maximum articles in an edition (`1..=100`) |
-| `QUIRE_EDITION_MAX_PER_FEED` | `5` | Active (Phase 5) | Maximum articles from one feed (`1..=100`) |
-| `QUIRE_EDITION_MIN_RELEVANCE` | `0` | Active (Phase 5) | Leave out articles that AI scored lower (`0..=100`) |
-| `QUIRE_EDITION_BRIEFING` | `true` | Active (Phase 5) | Start scheduled editions with an AI briefing when `QUIRE_AI_ENABLED` is on |
 | `QUIRE_ELEVENREADER_REFRESH_TOKEN` | *(empty)* | Active (Phase 6) | Secret Firebase refresh token (environment only; never displayed) |
-| `QUIRE_ELEVENREADER_AUTO` | `false` | Active (Phase 6) | Send scheduled editions to ElevenReader automatically |
 | `QUIRE_ELEVENREADER_FORMAT` | `epub` | Active (Phase 6) | File to send: `epub` or `txt` |
+| `QUIRE_AUTH_USERNAME` | *(empty)* | Active (Phase 7) | User name of the login; must be set together with the password |
+| `QUIRE_AUTH_PASSWORD` | *(empty)* | Active (Phase 7) | Secret password of the login (environment only; never displayed) |
+| `QUIRE_NOTIFY_URL` | *(empty)* | Active (Phase 7) | Secret ntfy topic or webhook address (environment only; never displayed) |
+| `QUIRE_NOTIFY_TOKEN` | *(empty)* | Active (Phase 7) | Secret access token for the notification server (environment only; never displayed) |
+| `QUIRE_NOTIFY_EVENTS` | `all` | Active (Phase 7) | `all`, or `failures` for problems only |
+| `QUIRE_NOTIFY_FORMAT` | `ntfy` | Active (Phase 7) | `ntfy` or `json` |
 
 ---
 
@@ -202,6 +229,8 @@ services:
       QUIRE_DATABASE_URL: "sqlite:///data/quire.db"
       QUIRE_LOG_LEVEL: "${QUIRE_LOG_LEVEL:-info}"
       QUIRE_TIMEZONE: "${QUIRE_TIMEZONE:-America/Los_Angeles}"
+      QUIRE_AUTH_USERNAME: "${QUIRE_AUTH_USERNAME:-}"
+      QUIRE_AUTH_PASSWORD: "${QUIRE_AUTH_PASSWORD:-}"
     volumes:
       - quire_data:/data
     healthcheck:

@@ -163,6 +163,11 @@ services:
       QUIRE_AI_API_KEY: ""
       # Reviews must not upload to a real account either.
       QUIRE_ELEVENREADER_REFRESH_TOKEN: ""
+      # Nor send notifications, or depend on the real login.
+      QUIRE_NOTIFY_URL: ""
+      QUIRE_NOTIFY_TOKEN: ""
+      QUIRE_AUTH_USERNAME: ""
+      QUIRE_AUTH_PASSWORD: ""
     ports: !override
       - "${host_port}:8080"
 EOF

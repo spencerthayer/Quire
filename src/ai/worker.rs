@@ -18,7 +18,9 @@ use crate::ai::{
     BriefingSource, CATEGORIES, ClaimedAiJob,
 };
 use crate::articles::normalizer::{html_to_normalized_text, normalize_whitespace};
+use crate::articles::{LONG_ENOUGH_SQL, tagged_sql};
 use crate::config::AppConfig;
+use crate::editions::profiles::tags_json;
 use crate::error::{AppError, AppResult};
 
 /// Text sent per request, about 3,000 tokens of English.
@@ -205,23 +207,28 @@ impl AiWorker {
         job: &ClaimedAiJob,
         briefing_id: i64,
     ) -> Result<(), JobError> {
-        let (window_hours,): (i64,) =
-            sqlx::query_as("SELECT window_hours FROM ai_briefings WHERE id = ?")
+        let (window_hours, tags, min_words): (i64, String, i64) =
+            sqlx::query_as("SELECT window_hours, tags, min_words FROM ai_briefings WHERE id = ?")
                 .bind(briefing_id)
                 .fetch_one(&self.pool)
                 .await?;
         let since = (Utc::now() - ChronoDuration::hours(window_hours))
             .to_rfc3339_opts(SecondsFormat::Secs, true);
-        let rows: Vec<(i64, String, String, String, String)> = sqlx::query_as(
+        let tagged = tagged_sql(3);
+        let rows: Vec<(i64, String, String, String, String)> = sqlx::query_as(&format!(
             "SELECT a.id, a.title, a.canonical_url, an.category, an.summary
              FROM articles a
              INNER JOIN article_analyses an ON an.article_id = a.id
-             WHERE a.discovered_at >= ? AND an.summary IS NOT NULL
+             WHERE a.discovered_at >= ?1 AND an.summary IS NOT NULL
+               AND {tagged} AND {LONG_ENOUGH_SQL}
+               AND (a.word_count IS NULL OR a.word_count >= ?4)
              ORDER BY an.relevance DESC NULLS LAST, a.discovered_at DESC, a.id DESC
-             LIMIT ?",
-        )
+             LIMIT ?2",
+        ))
         .bind(&since)
         .bind(MAX_BRIEFING_ARTICLES)
+        .bind(tags_json(&tags))
+        .bind(min_words)
         .fetch_all(&self.pool)
         .await?;
         if rows.is_empty() {

@@ -184,14 +184,16 @@
                     <option value="epub" {% if item.value == "epub" %}selected{% endif %}>EPUB</option>
                     <option value="txt" {% if item.value == "txt" %}selected{% endif %}>TXT</option>
                 </select>
-                {% else if item.key == "edition_weekday" %}
+                {% else if item.key == "notify_events" %}
                 <select id="{{ item.key }}" name="{{ item.key }}" {% if !item.editable_in_ui %}disabled{% endif %}>
-                    {% for (day, label) in [("sun", "Sunday"), ("mon", "Monday"), ("tue", "Tuesday"), ("wed", "Wednesday"), ("thu", "Thursday"), ("fri", "Friday"), ("sat", "Saturday")] %}
-                    <option value="{{ label|lower }}" {% if item.value.starts_with(*day) %}selected{% endif %}>{{ label }}</option>
-                    {% endfor %}
+                    <option value="all" {% if item.value == "all" %}selected{% endif %}>Everything (all)</option>
+                    <option value="failures" {% if item.value == "failures" %}selected{% endif %}>Problems only (failures)</option>
                 </select>
-                {% else if item.key == "edition_time" %}
-                <input id="{{ item.key }}" name="{{ item.key }}" type="time" value="{{ item.value }}" {% if !item.editable_in_ui %}disabled{% endif %}>
+                {% else if item.key == "notify_format" %}
+                <select id="{{ item.key }}" name="{{ item.key }}" {% if !item.editable_in_ui %}disabled{% endif %}>
+                    <option value="ntfy" {% if item.value == "ntfy" %}selected{% endif %}>ntfy</option>
+                    <option value="json" {% if item.value == "json" %}selected{% endif %}>JSON webhook</option>
+                </select>
                 {% else if item.key == "ai_topic_profile" %}
                 <textarea id="{{ item.key }}" name="{{ item.key }}" rows="4" maxlength="2000" {% if !item.editable_in_ui %}disabled{% endif %}>{{ item.value }}</textarea>
                 {% else if item.key == "ai_base_url" || item.key == "ai_model" %}

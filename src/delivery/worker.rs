@@ -92,6 +92,7 @@ impl DeliveryWorker {
             Err(err) => warn!(edition_id = id, error = ?err, "Edition delivery failed"),
         }
         delivery::finish_delivery(&self.pool, id, &result).await?;
+        self.wake.notify_waiters();
         Ok(true)
     }
 

@@ -9,7 +9,8 @@ use http_body_util::BodyExt;
 use quire::articles::prune_expired_articles;
 use quire::config::AppConfig;
 use quire::db;
-use quire::editions::{self, EditionRow, EditionSettings};
+use quire::editions::profiles::{Profile, save_profile};
+use quire::editions::{self, EditionRow};
 use quire::web::{AppState, create_router};
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -143,16 +144,28 @@ async fn post(st: &AppState, uri: &str, form: &str) -> StatusCode {
 }
 
 async fn schedule(st: &AppState, now: &str) -> usize {
-    let settings =
-        EditionSettings::resolve(&st.config, &db::get_all_settings(&st.db).await.unwrap());
-    editions::enqueue_due_editions(&st.db, &settings, false, now.parse().unwrap())
+    editions::enqueue_due_editions(&st.db, chrono_tz::UTC, false, now.parse().unwrap())
         .await
         .unwrap()
 }
 
+async fn add_profile(st: &AppState, name: &str, days: &str, time: &str) -> i64 {
+    let profile = Profile {
+        name: name.to_string(),
+        days: days.to_string(),
+        time: time.to_string(),
+        ..Default::default()
+    };
+    save_profile(&st.db, &profile).await.unwrap()
+}
+
+const EVERY_DAY: &str = "mon,tue,wed,thu,fri,sat,sun";
+
 async fn window(st: &AppState) -> (String, String, String) {
     sqlx::query_as(
-        "SELECT trigger_type, window_start, window_end FROM editions ORDER BY id DESC LIMIT 1",
+        "SELECT p.name, e.window_start, e.window_end
+         FROM editions e INNER JOIN edition_profiles p ON p.id = e.profile_id
+         WHERE e.scheduled = 1 ORDER BY e.id DESC LIMIT 1",
     )
     .fetch_one(&st.db)
     .await
@@ -161,12 +174,16 @@ async fn window(st: &AppState) -> (String, String, String) {
 
 #[tokio::test]
 async fn selects_orders_and_downloads_a_manual_edition() {
-    let (tmp, st) = setup(&[
-        ("QUIRE_EDITION_MIN_RELEVANCE", "40"),
-        ("QUIRE_EDITION_MAX_PER_FEED", "3"),
-        ("QUIRE_EDITION_MAX_ARTICLES", "4"),
-    ])
-    .await;
+    let (tmp, st) = setup(&[]).await;
+    let profile = Profile {
+        name: "Picks".to_string(),
+        enabled: false,
+        min_relevance: 40,
+        max_per_feed: 3,
+        max_articles: 4,
+        ..Default::default()
+    };
+    let profile = save_profile(&st.db, &profile).await.unwrap();
     add(&st, 1, "top", "html", Some(90), &hours_ago(5)).await;
     add(&st, 1, "older", "html", Some(60), &hours_ago(4)).await;
     add(&st, 1, "newer", "html", Some(60), &hours_ago(3)).await;
@@ -186,7 +203,7 @@ async fn selects_orders_and_downloads_a_manual_edition() {
     add(&st, 2, "too-old", "html", Some(99), &hours_ago(30)).await;
 
     assert_eq!(
-        post(&st, "/editions", "days=1").await,
+        post(&st, "/editions", &format!("days=1&profile_id={profile}")).await,
         StatusCode::SEE_OTHER
     );
     let id = latest(&st).await.id;
@@ -246,17 +263,14 @@ async fn selects_orders_and_downloads_a_manual_edition() {
 
 #[tokio::test]
 async fn schedules_each_period_once_and_without_gaps() {
-    let (_tmp, st) = setup(&[
-        ("QUIRE_EDITION_DAILY_ENABLED", "true"),
-        ("QUIRE_EDITION_TIME", "18:00"),
-    ])
-    .await;
+    let (_tmp, st) = setup(&[]).await;
+    add_profile(&st, "Evening", EVERY_DAY, "18:00").await;
     // Turned on in the morning: yesterday evening's edition is not made up.
     assert_eq!(schedule(&st, "2026-12-20T09:00:00Z").await, 0);
     assert_eq!(schedule(&st, "2026-12-20T18:00:01Z").await, 1);
     assert_eq!(schedule(&st, "2026-12-20T18:00:06Z").await, 0);
     assert_eq!(schedule(&st, "2026-12-21T17:59:59Z").await, 0);
-    let daily = |start: &str, end: &str| ("daily".into(), start.into(), end.into());
+    let daily = |start: &str, end: &str| ("Evening".into(), start.into(), end.into());
     assert_eq!(
         window(&st).await,
         daily("2026-12-19T18:00:00Z", "2026-12-20T18:00:00Z")
@@ -286,17 +300,14 @@ async fn schedules_each_period_once_and_without_gaps() {
 
 #[tokio::test]
 async fn weekly_edition_runs_on_its_day() {
-    let (_tmp, st) = setup(&[
-        ("QUIRE_EDITION_WEEKLY_ENABLED", "true"),
-        ("QUIRE_EDITION_WEEKDAY", "Friday"),
-    ])
-    .await;
+    let (_tmp, st) = setup(&[]).await;
+    add_profile(&st, "Weekly", "fri", "06:00").await;
     assert_eq!(schedule(&st, "2026-12-24T12:00:00Z").await, 0);
     assert_eq!(schedule(&st, "2026-12-25T06:00:00Z").await, 1);
     assert_eq!(
         window(&st).await,
         (
-            "weekly".into(),
+            "Weekly".into(),
             "2026-12-18T06:00:00Z".into(),
             "2026-12-25T06:00:00Z".into()
         )
@@ -305,11 +316,8 @@ async fn weekly_edition_runs_on_its_day() {
 
 #[tokio::test]
 async fn scheduled_edition_waits_for_extraction_but_not_forever() {
-    let (_tmp, st) = setup(&[
-        ("QUIRE_EDITION_DAILY_ENABLED", "true"),
-        ("QUIRE_EDITION_TIME", "00:00"),
-    ])
-    .await;
+    let (_tmp, st) = setup(&[]).await;
+    add_profile(&st, "Midnight", EVERY_DAY, "00:00").await;
     let midnight: DateTime<Utc> = Utc::now()
         .date_naive()
         .and_hms_opt(0, 0, 0)
@@ -412,27 +420,46 @@ async fn adds_a_finished_briefing_and_builds_without_a_failed_one() {
 }
 
 #[tokio::test]
-async fn validates_settings_and_requests() {
-    let (_tmp, st) = setup(&[("QUIRE_EDITION_TIME", "7:05")]).await;
+async fn validates_profiles_and_requests() {
+    let (_tmp, st) = setup(&[]).await;
+    let valid = "name=Long+Reads&time=7%3A05&day_fri=true&enabled=true";
     for invalid in [
-        "edition_time=08%3A00",
-        "edition_weekday=someday",
-        "edition_max_articles=0",
-        "edition_max_per_feed=101",
-        "edition_min_relevance=-1",
+        "name=&time=07%3A05&day_fri=true",
+        "name=A&time=25%3A00&day_fri=true",
+        "name=A&time=07%3A05",
+        "name=A&time=07%3A05&day_fri=true&max_articles=0",
+        "name=A&time=07%3A05&day_fri=true&max_per_feed=101",
+        "name=A&time=07%3A05&day_fri=true&min_relevance=-1",
+        "name=A&time=07%3A05&day_fri=true&min_words=many",
     ] {
         assert_eq!(
-            post(&st, "/settings", invalid).await,
+            post(&st, "/profiles", invalid).await,
             StatusCode::BAD_REQUEST,
             "{invalid}"
         );
     }
-    let saved = "edition_weekday=friday&edition_weekly_enabled=true";
-    assert_eq!(post(&st, "/settings", saved).await, StatusCode::SEE_OTHER);
-    let page = String::from_utf8(get(&st, "/settings").await.2).unwrap();
-    assert!(page.contains("<option value=\"friday\" selected>Friday</option>"));
-    let page = String::from_utf8(get(&st, "/editions").await.2).unwrap();
-    assert!(page.contains("Built weekly on Fri at 07:05."));
+    assert_eq!(post(&st, "/profiles", valid).await, StatusCode::SEE_OTHER);
+    let page = String::from_utf8(get(&st, "/profiles").await.2).unwrap();
+    assert!(page.contains("Long Reads") && page.contains("Friday at 07:05"));
+    let duplicate = valid.replace("Long", "LONG");
+    assert_eq!(
+        post(&st, "/profiles", &duplicate).await,
+        StatusCode::BAD_REQUEST
+    );
+
+    let edited = "name=Weekend&time=09%3A00&day_sat=true&day_sun=true";
+    assert_eq!(
+        post(&st, "/profiles/1", edited).await,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(get(&st, "/profiles/1").await.0, StatusCode::OK);
+    let page = String::from_utf8(get(&st, "/profiles").await.2).unwrap();
+    assert!(page.contains("Weekend") && page.contains("Paused"));
+    assert_eq!(post(&st, "/profiles/0", valid).await, StatusCode::NOT_FOUND);
+    assert_eq!(
+        post(&st, "/editions", "days=1&profile_id=9").await,
+        StatusCode::NOT_FOUND
+    );
 
     assert_eq!(
         post(&st, "/editions", "days=0").await,

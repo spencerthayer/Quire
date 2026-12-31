@@ -133,6 +133,60 @@ pub fn extract_readable_html_from_str(
     Ok((sanitized, hash))
 }
 
+/// Extract the elements that match a feed's own CSS selector. `None` when nothing
+/// matches, for example after a redesign of the site.
+fn extract_selected_html(
+    raw_html: &str,
+    selector: &str,
+    document_url: &Url,
+) -> Option<(String, String)> {
+    let document = dom_query::Document::from(raw_html);
+    let selected: String = document
+        .try_select(selector)?
+        .iter()
+        .map(|element| element.html().to_string())
+        .collect();
+    let sanitized = sanitize_article_html(&selected, Some(document_url));
+    if html_to_normalized_text(&sanitized).is_empty() {
+        return None;
+    }
+    let hash = compute_content_hash(&sanitized);
+    Some((sanitized, hash))
+}
+
+/// Use the text from the feed as the full text, without a request.
+pub async fn extract_from_feed_text(article_url: &str, text: Option<String>) -> ExtractionResult {
+    let url = article_url.to_string();
+    let extracted = tokio::task::spawn_blocking(move || {
+        let base = Url::parse(&url).ok();
+        let html = sanitize_summary_fallback(&text?, base.as_ref())?;
+        let hash = compute_content_hash(&html);
+        Some((html, hash))
+    })
+    .await;
+    match extracted {
+        Ok(Some((sanitized_html, content_hash))) => ExtractionResult::Completed {
+            sanitized_html,
+            content_hash,
+            final_url: article_url.to_string(),
+        },
+        Ok(None) => ExtractionResult::Failed {
+            error_message: "The feed contains no text for this article.".to_string(),
+            retryable: false,
+            retry_after: None,
+            interim_fallback: None,
+            cancelled: false,
+        },
+        Err(err) => ExtractionResult::Failed {
+            error_message: format!("Article extraction worker panicked: {err}"),
+            retryable: true,
+            retry_after: None,
+            interim_fallback: None,
+            cancelled: false,
+        },
+    }
+}
+
 /// Download an article URL using the SSRF-hardened HTTP fetcher, verify its
 /// content type, decode the character set, and offload `dom_smoothie` readability
 /// extraction and `ammonia` sanitization to `tokio::task::spawn_blocking`.
@@ -150,13 +204,23 @@ pub async fn fetch_and_extract_article(
     options: &FetchRequestOptions,
     resolver: &Arc<dyn HostResolver>,
 ) -> ExtractionResult {
-    fetch_and_extract_article_cancellable(article_url, fallback_summary, options, resolver, None)
-        .await
+    fetch_and_extract_article_cancellable(
+        article_url,
+        fallback_summary,
+        None,
+        options,
+        resolver,
+        None,
+    )
+    .await
 }
 
+/// With a `selector`, only the matching elements are used. When it matches nothing, the
+/// article text is detected automatically.
 pub async fn fetch_and_extract_article_cancellable(
     article_url: &str,
     fallback_summary: Option<&str>,
+    selector: Option<&str>,
     options: &FetchRequestOptions,
     resolver: &Arc<dyn HostResolver>,
     cancel_rx: Option<watch::Receiver<bool>>,
@@ -173,6 +237,7 @@ pub async fn fetch_and_extract_article_cancellable(
     req_opts.max_attempts = req_opts.max_attempts.clamp(1, 2);
 
     let summary_owned = fallback_summary.map(str::to_string);
+    let selector = selector.map(str::to_string);
 
     match fetch_url_with_retries_cancellable(article_url, &req_opts, resolver, cancel_rx).await {
         Ok(FetchOutcome::Fetched {
@@ -211,7 +276,13 @@ pub async fn fetch_and_extract_article_cancellable(
                 }
 
                 let decoded_html = decode_http_bytes(&bytes, ct_clone.as_deref());
-                match extract_readable_html_from_str(&decoded_html, &final_url_clone) {
+                let selected = selector
+                    .as_deref()
+                    .and_then(|s| extract_selected_html(&decoded_html, s, &final_url_clone));
+                match selected.map_or_else(
+                    || extract_readable_html_from_str(&decoded_html, &final_url_clone),
+                    Ok,
+                ) {
                     Ok((sanitized_html, content_hash)) => ExtractionResult::Completed {
                         sanitized_html,
                         content_hash,

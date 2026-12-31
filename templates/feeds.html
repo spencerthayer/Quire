@@ -72,6 +72,7 @@
                 <input id="max_entries_override" name="max_entries_override" type="number" min="1" max="5000" placeholder="Default ({{ default_max_entries }})" value="{{ form_max_entries }}">
             </div>
         </div>
+        {% include "_feed_rules.html" %}
         <div class="checkbox-row">
             <input id="enabled" name="enabled" type="checkbox" value="true" {% if form_enabled %}checked{% endif %}>
             <label for="enabled">Enable automatic fetching</label>

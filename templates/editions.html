@@ -6,7 +6,7 @@
 <div class="page-header">
     <div>
         <h1>Editions</h1>
-        <p>Full-text articles collected into one EPUB and one plain-text file. {{ schedule }} <a href="/settings">Change in Settings</a></p>
+        <p>Full-text articles collected into one EPUB and one plain-text file. {% if profiles.is_empty() %}No schedule is set. <a href="/profiles">Create a profile</a>{% else %}<a href="/profiles">Profiles</a> build them on a schedule.{% endif %}</p>
     </div>
 </div>
 
@@ -25,6 +25,15 @@
             <select id="days" name="days">
                 <option value="1">The last 24 hours</option>
                 <option value="7">The last 7 days</option>
+            </select>
+        </div>
+        <div class="form-group">
+            <label for="profile_id">Profile</label>
+            <select id="profile_id" name="profile_id">
+                <option value="0">None (all feeds, up to 20 articles)</option>
+                {% for profile in profiles %}
+                <option value="{{ profile.id }}">{{ profile.name }}</option>
+                {% endfor %}
             </select>
         </div>
         {% if ai_ready %}

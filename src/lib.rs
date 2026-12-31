@@ -5,6 +5,7 @@ pub mod db;
 pub mod delivery;
 pub mod editions;
 pub mod error;
+pub mod events;
 pub mod export;
 pub mod feeds;
 pub mod web;

@@ -1,0 +1,136 @@
+{% extends "base.html" %}
+
+{% block title %}Profiles | Quire{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <div>
+        <h1>Profiles</h1>
+        <p>A profile builds an edition on its own schedule, with its own feeds and limits.</p>
+    </div>
+</div>
+
+{% match flash_message %}
+{% when Some with (msg) %}
+<div class="alert alert-success" role="status">{{ msg }}</div>
+{% when None %}
+{% endmatch %}
+
+{% match error_message %}
+{% when Some with (err) %}
+<div class="alert alert-error" role="alert">{{ err }}</div>
+{% when None %}
+{% endmatch %}
+
+{% if form.id == 0 && !profiles.is_empty() %}
+<div class="card">
+    <h2>Your Profiles ({{ profiles.len() }})</h2>
+    <div class="table-wrap">
+        <table>
+            <thead>
+                <tr>
+                    <th>Name</th>
+                    <th>Schedule</th>
+                    <th>Articles</th>
+                    <th>Actions</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for profile in profiles %}
+                <tr>
+                    <td><strong>{{ profile.name }}</strong></td>
+                    <td>{{ profile.schedule() }}</td>
+                    <td>
+                        {% if profile.tags.is_empty() %}All feeds{% else %}Feeds tagged {{ profile.tags }}{% endif %}
+                        <div class="form-help">Up to {{ profile.max_articles }}, {{ profile.max_per_feed }} per feed{% if profile.min_words > 0 %}, at least {{ profile.min_words }} words{% endif %}{% if profile.min_relevance > 0 %}, relevance {{ profile.min_relevance }} or higher{% endif %}</div>
+                    </td>
+                    <td>
+                        <div class="actions-cell">
+                            <a class="btn btn-secondary btn-sm" href="/profiles/{{ profile.id }}" aria-label="Edit {{ profile.name }}">Edit</a>
+                            <form class="inline-form" method="post" action="/profiles/{{ profile.id }}/delete">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                                <button class="btn btn-danger btn-sm" type="submit" aria-label="Delete {{ profile.name }}">Delete</button>
+                            </form>
+                        </div>
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endif %}
+
+<div class="card">
+    <h2>{% if form.id == 0 %}New Profile{% else %}Edit Profile{% endif %}</h2>
+    <form method="post" action="/profiles{% if form.id != 0 %}/{{ form.id }}{% endif %}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="form-grid">
+            <div class="form-group">
+                <label for="name">Name *</label>
+                <input id="name" name="name" type="text" required maxlength="100" placeholder="Morning Tech" value="{{ form.name }}">
+                <div class="form-help">Used as the title of its editions.</div>
+            </div>
+            <div class="form-group">
+                <label for="time">Time *</label>
+                <input id="time" name="time" type="time" required value="{{ form.time }}">
+                <div class="form-help">In {{ timezone }}. The files can take up to 30 minutes longer if articles are still being processed.</div>
+            </div>
+            <div class="form-group">
+                <label for="tags">Feed Tags (comma-separated)</label>
+                <input id="tags" name="tags" type="text" maxlength="500" placeholder="technology, science" value="{{ form.tags }}">
+                <div class="form-help">Only feeds with one of these tags. Leave empty for all feeds.</div>
+            </div>
+        </div>
+        <fieldset>
+            <legend>Days</legend>
+            <div class="checkbox-row day-row">
+                {% for (day, label) in days %}
+                <span>
+                    <input id="day_{{ day }}" name="day_{{ day }}" type="checkbox" value="true" {% if form.runs_on(day) %}checked{% endif %}>
+                    <label for="day_{{ day }}">{{ label }}</label>
+                </span>
+                {% endfor %}
+            </div>
+        </fieldset>
+        <div class="form-grid">
+            <div class="form-group">
+                <label for="max_articles">Max Articles</label>
+                <input id="max_articles" name="max_articles" type="number" min="1" max="100" value="{{ form.max_articles }}">
+                <div class="form-help">The most relevant ones are kept.</div>
+            </div>
+            <div class="form-group">
+                <label for="max_per_feed">Max Articles per Feed</label>
+                <input id="max_per_feed" name="max_per_feed" type="number" min="1" max="100" value="{{ form.max_per_feed }}">
+                <div class="form-help">Keeps one busy feed from filling an edition.</div>
+            </div>
+            <div class="form-group">
+                <label for="min_words">Minimum Length (words)</label>
+                <input id="min_words" name="min_words" type="number" min="0" max="100000" value="{{ form.min_words }}">
+                <div class="form-help">For example, 1200 for long reads only.</div>
+            </div>
+            <div class="form-group">
+                <label for="min_relevance">Minimum Relevance (0-100)</label>
+                <input id="min_relevance" name="min_relevance" type="number" min="0" max="100" value="{{ form.min_relevance }}">
+                <div class="form-help">Leaves out articles that AI scored lower. Articles without a score are kept.</div>
+            </div>
+        </div>
+        <div class="checkbox-row">
+            <input id="briefing" name="briefing" type="checkbox" value="true" {% if form.briefing %}checked{% endif %}>
+            <label for="briefing">Start with an AI briefing (needs automatic AI analysis and uses the AI budget)</label>
+        </div>
+        <div class="checkbox-row">
+            <input id="deliver" name="deliver" type="checkbox" value="true" {% if form.deliver %}checked{% endif %}>
+            <label for="deliver">Send to ElevenReader when ready (experimental{% if !delivery_ready %}; needs QUIRE_ELEVENREADER_REFRESH_TOKEN{% endif %})</label>
+        </div>
+        <div class="checkbox-row">
+            <input id="enabled" name="enabled" type="checkbox" value="true" {% if form.enabled %}checked{% endif %}>
+            <label for="enabled">Build on this schedule (if today's time has already passed, the first edition is built right away)</label>
+        </div>
+        <div class="actions-cell">
+            <button class="btn btn-primary" type="submit">{% if form.id == 0 %}Create Profile{% else %}Save Changes{% endif %}</button>
+            {% if form.id != 0 %}<a class="btn btn-secondary" href="/profiles">Cancel</a>{% endif %}
+        </div>
+    </form>
+</div>
+{% endblock %}

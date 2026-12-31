@@ -3,7 +3,6 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use chrono::{NaiveTime, Weekday};
 use chrono_tz::Tz;
 use serde::Serialize;
 use url::{Host, Url};
@@ -38,8 +37,8 @@ pub const DEFAULT_FETCH_HISTORY_RETENTION: i64 = 100;
 // Phase 3 Library Defaults
 pub const DEFAULT_ARTICLE_RETENTION_DAYS: u32 = 0; // 0 keeps articles forever
 
-/// A nonsecret AI, edition, or delivery setting. All of them share one code path, unlike the typed
-/// ingestion settings above.
+/// A nonsecret AI, delivery, or notification setting. All of them share one code path, unlike
+/// the typed ingestion settings above.
 pub struct SettingOption {
     pub key: &'static str,
     pub env_var: &'static str,
@@ -48,7 +47,7 @@ pub struct SettingOption {
     pub default: &'static str,
 }
 
-pub const SETTING_OPTIONS: [SettingOption; 19] = [
+pub const SETTING_OPTIONS: [SettingOption; 12] = [
     SettingOption {
         key: "ai_enabled",
         env_var: "QUIRE_AI_ENABLED",
@@ -113,74 +112,25 @@ pub const SETTING_OPTIONS: [SettingOption; 19] = [
         default: "10",
     },
     SettingOption {
-        key: "edition_daily_enabled",
-        env_var: "QUIRE_EDITION_DAILY_ENABLED",
-        label: "Daily Edition",
-        description: "Build an edition every day. If today's time has already passed, the first one is built right away.",
-        default: "false",
-    },
-    SettingOption {
-        key: "edition_weekly_enabled",
-        env_var: "QUIRE_EDITION_WEEKLY_ENABLED",
-        label: "Weekly Edition",
-        description: "Build an edition once a week, in addition to any daily one.",
-        default: "false",
-    },
-    SettingOption {
-        key: "edition_time",
-        env_var: "QUIRE_EDITION_TIME",
-        label: "Edition Time",
-        description: "In the application timezone. The files can take up to 30 minutes longer if articles are still being processed.",
-        default: "06:00",
-    },
-    SettingOption {
-        key: "edition_weekday",
-        env_var: "QUIRE_EDITION_WEEKDAY",
-        label: "Weekly Edition Day",
-        description: "Day of the weekly edition.",
-        default: "sunday",
-    },
-    SettingOption {
-        key: "edition_max_articles",
-        env_var: "QUIRE_EDITION_MAX_ARTICLES",
-        label: "Max Articles per Edition",
-        description: "1 to 100. The most relevant articles are kept.",
-        default: "20",
-    },
-    SettingOption {
-        key: "edition_max_per_feed",
-        env_var: "QUIRE_EDITION_MAX_PER_FEED",
-        label: "Max Articles per Feed",
-        description: "1 to 100. Keeps one busy feed from filling an edition.",
-        default: "5",
-    },
-    SettingOption {
-        key: "edition_min_relevance",
-        env_var: "QUIRE_EDITION_MIN_RELEVANCE",
-        label: "Minimum Relevance",
-        description: "0 to 100. Leaves out articles that AI scored lower. Articles without a score are kept.",
-        default: "0",
-    },
-    SettingOption {
-        key: "edition_briefing",
-        env_var: "QUIRE_EDITION_BRIEFING",
-        label: "Briefing in Scheduled Editions",
-        description: "Start each scheduled edition with an AI briefing. Needs automatic AI analysis and uses the AI budget.",
-        default: "true",
-    },
-    SettingOption {
-        key: "elevenreader_auto",
-        env_var: "QUIRE_ELEVENREADER_AUTO",
-        label: "Send Scheduled Editions",
-        description: "Send each scheduled edition to ElevenReader when it is ready. Other editions are only sent when you click Send.",
-        default: "false",
-    },
-    SettingOption {
         key: "elevenreader_format",
         env_var: "QUIRE_ELEVENREADER_FORMAT",
         label: "File Format",
         description: "epub keeps chapters and links. txt contains no links.",
         default: "epub",
+    },
+    SettingOption {
+        key: "notify_events",
+        env_var: "QUIRE_NOTIFY_EVENTS",
+        label: "Notify About",
+        description: "all includes finished and sent editions. failures covers failed editions and deliveries, and feeds that fail 3 times in a row.",
+        default: "all",
+    },
+    SettingOption {
+        key: "notify_format",
+        env_var: "QUIRE_NOTIFY_FORMAT",
+        label: "Notification Format",
+        description: "ntfy for an ntfy topic, json for any other webhook.",
+        default: "ntfy",
     },
 ];
 
@@ -321,12 +271,19 @@ pub struct AppConfig {
     pub article_retention_days: u32,
     pub article_retention_days_source: ConfigSource,
 
-    // Phase 4 to 6 Configuration: the `SETTING_OPTIONS` that are set in the environment
+    // Phase 4 to 7 Configuration: the `SETTING_OPTIONS` that are set in the environment
     option_env: HashMap<&'static str, String>,
     pub ai_api_key: Option<SecretString>,
 
     // Phase 6 Delivery Configuration
     pub elevenreader_refresh_token: Option<SecretString>,
+
+    // Phase 7 Notification and Login Configuration
+    /// Secret, because an ntfy topic or webhook address works like a password.
+    pub notify_url: Option<SecretString>,
+    pub notify_token: Option<SecretString>,
+    /// User name and password. `None` leaves Quire open to everyone who can reach it.
+    pub login: Option<(String, SecretString)>,
 }
 
 impl AppConfig {
@@ -574,6 +531,28 @@ impl AppConfig {
         let ai_api_key = get_non_empty("QUIRE_AI_API_KEY").map(SecretString::new);
         let elevenreader_refresh_token =
             get_non_empty("QUIRE_ELEVENREADER_REFRESH_TOKEN").map(SecretString::new);
+        let notify_url = get_non_empty("QUIRE_NOTIFY_URL")
+            .map(|raw| validate_service_url(&raw, "QUIRE_NOTIFY_URL"))
+            .transpose()
+            .map_err(|e| AppError::Config(e.to_string()))?
+            .map(SecretString::new);
+        let notify_token = get_non_empty("QUIRE_NOTIFY_TOKEN").map(SecretString::new);
+        let login = match (
+            get_non_empty("QUIRE_AUTH_USERNAME"),
+            get_non_empty("QUIRE_AUTH_PASSWORD"),
+        ) {
+            (None, None) => None,
+            (Some(name), Some(password)) if !name.contains(':') => {
+                Some((name, SecretString::new(password)))
+            }
+            // Starting without a login would silently expose Quire.
+            _ => {
+                return Err(AppError::Config(
+                    "Set both QUIRE_AUTH_USERNAME and QUIRE_AUTH_PASSWORD, or neither. The user name must not contain a colon."
+                        .to_string(),
+                ));
+            }
+        };
 
         Ok(Self {
             host,
@@ -619,6 +598,9 @@ impl AppConfig {
             option_env,
             ai_api_key,
             elevenreader_refresh_token,
+            notify_url,
+            notify_token,
+            login,
         })
     }
 
@@ -781,6 +763,14 @@ impl AppConfig {
             fetch_history_retention: DEFAULT_FETCH_HISTORY_RETENTION,
             article_retention_days,
         }
+    }
+
+    /// The timezone of edition schedules and dates.
+    pub fn edition_timezone(&self, db_settings: &HashMap<String, String>) -> Tz {
+        self.resolve_runtime_ingestion(db_settings)
+            .timezone
+            .parse()
+            .unwrap_or(Tz::UTC)
     }
 
     pub fn is_option_locked(&self, key: &str) -> bool {
@@ -1048,13 +1038,55 @@ impl AppConfig {
                 editable_in_ui: source != ConfigSource::Environment,
                 phase_status: if option.key.starts_with("ai_") {
                     "Active (Phase 4)"
-                } else if option.key.starts_with("edition_") {
-                    "Active (Phase 5)"
+                } else if option.key.starts_with("notify_") {
+                    "Active (Phase 7)"
                 } else {
                     "Active (Phase 6)"
                 },
             }
         }));
+        for (key, env_var, label, description, configured) in [
+            (
+                "notify_url",
+                "QUIRE_NOTIFY_URL",
+                "Notification Address",
+                "ntfy topic or webhook that receives notifications (environment only; never displayed).",
+                self.notify_url.is_some(),
+            ),
+            (
+                "notify_token",
+                "QUIRE_NOTIFY_TOKEN",
+                "Notification Token",
+                "Optional access token for the notification server (environment only; never displayed).",
+                self.notify_token.is_some(),
+            ),
+            (
+                "auth_password",
+                "QUIRE_AUTH_PASSWORD",
+                "Login",
+                "User name and password that protect every page (environment only; never displayed).",
+                self.login.is_some(),
+            ),
+        ] {
+            settings.push(ResolvedSetting {
+                key,
+                env_var,
+                label,
+                description,
+                value: if configured {
+                    "Configured (redacted)".to_string()
+                } else {
+                    "Not configured".to_string()
+                },
+                source: if configured {
+                    ConfigSource::Environment
+                } else {
+                    ConfigSource::Default
+                },
+                editable_in_ui: false,
+                phase_status: "Active (Phase 7)",
+            });
+        }
         settings.extend([
             ResolvedSetting {
                 key: "ai_api_key",
@@ -1109,47 +1141,23 @@ pub fn validate_option(option: &SettingOption, raw: &str) -> AppResult<String> {
         }
         Ok(raw.to_string())
     };
-    let whole_number = |min: u32, max: u32| {
-        raw.parse::<u32>()
-            .ok()
-            .filter(|n| (min..=max).contains(n))
-            .map(|n| n.to_string())
-            .ok_or_else(|| {
-                AppError::Validation(format!(
-                    "{label} must be a whole number between {min} and {max}."
-                ))
-            })
+    let one_of = |choices: &[&str]| {
+        let value = raw.to_ascii_lowercase();
+        if choices.contains(&value.as_str()) {
+            return Ok(value);
+        }
+        Err(AppError::Validation(format!(
+            "{label} must be one of: {}.",
+            choices.join(", ")
+        )))
     };
     match option.key {
-        "ai_enabled"
-        | "edition_daily_enabled"
-        | "edition_weekly_enabled"
-        | "edition_briefing"
-        | "elevenreader_auto" => Ok(parse_bool_setting(raw, label)?.to_string()),
-        "elevenreader_format" => match raw.to_ascii_lowercase() {
-            format if format == "epub" || format == "txt" => Ok(format),
-            _ => Err(AppError::Validation(format!(
-                "{label} must be epub or txt."
-            ))),
-        },
-        "edition_time" => NaiveTime::parse_from_str(raw, "%H:%M")
-            .map(|t| t.format("%H:%M").to_string())
-            .map_err(|_| {
-                AppError::Validation(format!("{label} must be a 24-hour time such as 06:00."))
-            }),
-        "edition_weekday" => raw
-            .parse::<Weekday>()
-            .map(|_| raw.to_ascii_lowercase())
-            .map_err(|_| AppError::Validation(format!("{label} must be a day such as sunday."))),
-        "edition_max_articles" | "edition_max_per_feed" => whole_number(1, 100),
-        "edition_min_relevance" => whole_number(0, 100),
-        "ai_provider" => match raw.to_ascii_lowercase() {
-            p if ["ollama", "openai", "openrouter"].contains(&p.as_str()) => Ok(p),
-            _ => Err(AppError::Validation(format!(
-                "{label} must be ollama, openai, or openrouter."
-            ))),
-        },
-        "ai_base_url" => Ok(validate_ai_base_url(raw)?.to_string()),
+        "ai_enabled" => Ok(parse_bool_setting(raw, label)?.to_string()),
+        "elevenreader_format" => one_of(&["epub", "txt"]),
+        "notify_events" => one_of(&["all", "failures"]),
+        "notify_format" => one_of(&["ntfy", "json"]),
+        "ai_provider" => one_of(&["ollama", "openai", "openrouter"]),
+        "ai_base_url" => Ok(validate_service_url(raw, label)?.to_string()),
         "ai_model" => max_chars(200),
         "ai_topic_profile" => max_chars(2000),
         _ => raw
@@ -1163,10 +1171,10 @@ pub fn validate_option(option: &SettingOption, raw: &str) -> AppResult<String> {
     }
 }
 
-/// Unlike feed URLs, the AI server may be on this machine or the local network. Cloud
-/// metadata addresses are still refused.
-pub fn validate_ai_base_url(raw: &str) -> AppResult<Url> {
-    let invalid = |reason: &str| AppError::Validation(format!("AI Base URL {reason}"));
+/// Unlike feed URLs, the AI and notification servers may be on this machine or the local
+/// network. Cloud metadata addresses are still refused.
+pub fn validate_service_url(raw: &str, label: &str) -> AppResult<Url> {
+    let invalid = |reason: &str| AppError::Validation(format!("{label} {reason}"));
     let parsed =
         Url::parse(raw.trim()).map_err(|_| invalid("must be a valid http:// or https:// URL."))?;
     if !matches!(parsed.scheme(), "http" | "https") {

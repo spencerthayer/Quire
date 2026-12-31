@@ -18,6 +18,7 @@ Quire is organized into focused internal modules within one crate:
 * **`src/feeds/validation.rs`**: Centralized outbound HTTP URL validation, IPv4/IPv6 restricted network classification (`is_disallowed_ip`), and injectable DNS hostname resolution (`HostResolver` / `SystemDnsResolver`).
 * **`src/feeds/fetcher.rs`**: Shared outbound HTTP execution engine (`fetch_url_with_retries`) handling DNS pinning, redirect validation, conditional requests (`If-None-Match` / `If-Modified-Since`), streaming byte limits, timeouts, and exponential backoff with jitter and `Retry-After` support.
 * **`src/feeds/parser.rs`**: RSS 2.0, RSS 1.0/RDF, and Atom 1.0 parsing via `feed-rs`, character set decoding (`encoding_rs`), XXE/DTD entity rejection, entry metadata extraction, and per-fetch entry truncation.
+* **`src/feeds/rules.rs`**: Per-feed rules: keyword matching at ingestion, the minimum length, and how full text is obtained.
 * **`src/feeds/scheduler.rs`**: `IngestionCoordinator` with two dispatchers (feed fetch and article extraction) and an article retention loop. Each dispatcher admits a new claim only while its in-flight count is below the configured limit. Manual actions mark SQLite rows due and notify the dispatchers. Startup takes an exclusive lock on `{data_dir}/quire.lock` before opening the database. A second process exits with `Another Quire instance is using {dir}`. The data directory must be on local storage. The lock is not reliable on NFS or SMB.
 * **`src/articles/mod.rs`**: Transactional article deduplication and persistence (`persist_discovered_entries`), cross-feed source tracking (`article_feed_sources`), SQLite-backed extraction job claiming (`claim_next_extraction_job`) and completion (`complete_extraction_job`) using `BEGIN IMMEDIATE`, and paginated/filtered article queries.
 * **`src/articles/normalizer.rs`**: Relative URL resolution, conservative canonical URL normalization (stripping fragments and known tracking parameters such as `utm_*`, `fbclid`, `gclid`), whitespace normalization, and SHA-256 content hashing over normalized text.
@@ -26,12 +27,16 @@ Quire is organized into focused internal modules within one crate:
 * **`src/ai/mod.rs`**: AI settings resolution, the `ai_jobs` queue, analysis and briefing storage, and the spending ledger. It reads stored articles only and is independent of feed fetching.
 * **`src/ai/client.rs`**: One request to Ollama's native `/api/chat` or an OpenAI-compatible `/chat/completions`, with a JSON schema for the reply. No proxies or redirects, a 300 second timeout, and a 4 MiB response limit.
 * **`src/ai/worker.rs`**: The AI worker loop, prompts, and validation of model replies. It runs one request at a time.
-* **`src/editions/mod.rs`**: Edition settings, schedule calculation, article selection, and the build queue in the `editions` table.
+* **`src/editions/mod.rs`**: Schedule calculation, article selection, and the build queue in the `editions` table.
+* **`src/editions/profiles.rs`**: Publication profiles in the `edition_profiles` table and their validation.
 * **`src/editions/worker.rs`**: The edition loop. It queues due editions, waits for extraction, analysis, and briefings, and builds one edition at a time.
 * **`src/export/mod.rs`**: Writes a composed publication as EPUB 3 (`epub-builder`) and TXT. It does not access SQLite.
 * **`src/export/markup.rs`**: Rebuilds sanitized article HTML as strict XHTML and plain text.
 * **`src/delivery/mod.rs`** and **`src/delivery/worker.rs`**: The `Delivery` trait and the delivery queue in the `editions` table, one upload at a time.
 * **`src/delivery/elevenreader.rs`**: The unofficial ElevenReader client behind that trait. It exchanges the refresh token for an access token kept in memory and uploads the file. No proxies or redirects, and a 120 second timeout.
+* **`src/events/mod.rs`**: The activity log. Events are inserted in the transaction that causes them.
+* **`src/events/notifier.rs`**: Sends queued events to ntfy or a webhook, one at a time. No proxies or redirects, and a 15 second timeout.
+* **`src/web/login.rs`**, **`src/web/profiles.rs`**, and **`src/web/activity.rs`**: The optional login and the pages for profiles and the activity log.
 * **`src/web/mod.rs`**: Axum router, Askama HTML templates, double-submit cookie CSRF protection, manual fetch and retry handlers, pagination/filtering, and `GET /health`.
 
 ## 3. Ingestion & Extraction Pipeline
@@ -79,7 +84,7 @@ SQLite Article Storage
 Browser Article Library (/articles & /articles/{id})
 ```
 
-## 4. SQLite Schema (`migrations/0001` through `0010`)
+## 4. SQLite Schema (`migrations/0001` through `0011`)
 
 All connections enforce `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL`, `PRAGMA foreign_keys = ON`, and a 10-second busy timeout. Write-then-read transactions that can hit `SQLITE_BUSY` go through `db::with_write_retry` (`BEGIN IMMEDIATE`, three attempts, 250 ms then 1 s, plus or minus 20 percent jitter).
 
@@ -132,9 +137,18 @@ Durable AI queue with one row per article or briefing. The worker creates rows f
 One row per model request. The row is inserted with the worst-case cost in the same transaction that checks the budgets, before the request is sent, then corrected with the reported token counts. It is removed when the server rejected the request. After a timeout or crash the worst-case cost stays.
 
 ### `editions` and `edition_articles`
-`editions` is also the durable build queue: `draft` (waiting), `generating`, `completed`, or `failed`. A unique index allows one scheduled edition of each kind per local date. `window_start` (exclusive) and `window_end` (inclusive) bound `discovered_at`. A scheduled window starts at the `window_end` of the last completed edition of its kind when that is at most seven periods old, otherwise one period earlier. Claiming an edition and storing its articles with their `position` is one transaction, so retention cannot remove an article during the build. Files are written to `{data_dir}/editions/edition-{id}.epub` and `.txt` under a temporary name and then renamed. A failed write is retried, up to 3 attempts. Startup requeues editions left in `generating`. A failed edition releases its articles. Scheduled editions wait up to 30 minutes for extraction and analysis, and any edition with a briefing waits up to 30 minutes for it. The edition is then built without whatever is missing.
+`editions` is also the durable build queue: `draft` (waiting), `generating`, `completed`, or `failed`. A unique index allows one scheduled edition of each profile per local date. `window_start` (exclusive) and `window_end` (inclusive) bound `discovered_at`. A scheduled window starts at the `window_end` of the last completed edition of its profile when that is at most seven periods old, otherwise one period earlier. Claiming an edition and storing its articles with their `position` is one transaction, so retention cannot remove an article during the build. Files are written to `{data_dir}/editions/edition-{id}.epub` and `.txt` under a temporary name and then renamed. A failed write is retried, up to 3 attempts. Startup requeues editions left in `generating`. A failed edition releases its articles. Scheduled editions wait up to 30 minutes for extraction and analysis, and any edition with a briefing waits up to 30 minutes for it. The edition is then built without whatever is missing.
 
 The `delivery_*` columns hold the delivery queue: NULL (not requested), `queued`, `sending`, `delivered`, or `failed`. `status` only describes the build, and its `delivered` value is unused. A finished scheduled edition is queued in the same update that completes it. Connection failures, HTTP 429, and HTTP 503 mean nothing was accepted, so they are retried after 5 to 80 minutes or `Retry-After`, up to 6 attempts. A timeout, another HTTP 5xx, a shutdown, or a crash during the upload may leave a copy in the library, so those deliveries fail with a message instead of being repeated.
+
+### `edition_profiles`
+Schedule and selection rules of an edition. `days` is a list such as `mon,fri`, `time` is `HH:MM` in the application timezone, and `tags` limits the feeds. Rules are read when an edition is built, not when it is queued. Deleting a profile keeps its editions with `profile_id` NULL. An on-demand edition without a profile uses the defaults in `Profile::default`. A profile with a briefing requests its own from the articles that match its tags and minimum length.
+
+### Feed rules
+`feeds.allow_keywords` and `block_keywords` are applied between parsing and persistence, and rejected entries count as `entries_skipped`. Changing them clears `etag` and `last_modified`. `feeds.min_words` is compared with `articles.word_count` when editions, briefings, and automatic analysis select articles, so nothing is deleted. An article passes when at least one of its feeds accepts its length. `use_feed_text` and `content_selector` come from the article's primary feed (`articles.feed_id`).
+
+### `events`
+The activity log and the durable notification queue. `notify_status` is NULL (not wanted), `queued`, `sent`, or `failed`. Without `QUIRE_NOTIFY_URL`, queued events are set to NULL right away. Connection failures, HTTP 408, 429, and 5xx are retried after 1 to 16 minutes, up to 6 attempts. A crash after sending can repeat a notification. Only the latest 2,000 events are kept.
 
 ### `feed_fetch_runs`
 Stores execution history per feed (`trigger_type`, `status`, `started_at`, `completed_at`, `duration_ms`, `http_status`, `entries_seen`, `entries_skipped`, `entries_truncated`, `articles_inserted`, `articles_updated`, `articles_unchanged`, `extraction_queued`, `error_category`, `error_message`). Automatically pruned to the most recent 100 runs per feed on completion.
@@ -159,7 +173,13 @@ Quire fetches only public unicast addresses. `is_public_unicast` is an allow-lis
 * If an upstream server uses a public address to proxy internal content, this check cannot see that.
 
 ### AI server requests
-The AI server may be on the local network, so the public-address rule above does not apply to it. Link-local and cloud metadata addresses are refused. The base URL is editable in the browser and Quire has no login, so `QUIRE_AI_API_KEY` is only sent to a provider's default address or to a base URL from the environment. Only the `error` message of a failed reply is stored, never the body. Article text is untrusted input to the model: replies are parsed as JSON, limited in length, matched against known categories and sources, and escaped when rendered.
+The AI server may be on the local network, so the public-address rule above does not apply to it. Link-local and cloud metadata addresses are refused. The base URL is editable in the browser and the login is optional, so `QUIRE_AI_API_KEY` is only sent to a provider's default address or to a base URL from the environment. Only the `error` message of a failed reply is stored, never the body. Article text is untrusted input to the model: replies are parsed as JSON, limited in length, matched against known categories and sources, and escaped when rendered.
+
+### Login
+`QUIRE_AUTH_USERNAME` and `QUIRE_AUTH_PASSWORD` turn on HTTP Basic for every route except `/health`. Startup fails when only one is set. Credentials are compared as SHA-256 digests, and a wrong login is answered after one second. CSRF checks still apply.
+
+### Notification address
+`QUIRE_NOTIFY_URL` can only come from the environment, because it works like a password. It may be on the local network, but link-local and cloud metadata addresses are refused. It is never stored, displayed, or logged.
 
 ### Response & Parser Hardening
 * Responses are read via `bytes_stream()` with incremental byte-count enforcement (`10 MiB` default for feeds, `15 MiB` default for articles).

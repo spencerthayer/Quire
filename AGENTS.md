@@ -51,13 +51,14 @@ Keep the following responsibilities decoupled into separate modules so any exter
 
 1. **Application Configuration** (`src/config.rs`)
 2. **Database & Migrations** (`src/db/`)
-3. **Feed Management, Fetching, Parsing & Scheduling** (`src/feeds/mod.rs`, `src/feeds/fetcher.rs`, `src/feeds/parser.rs`, `src/feeds/scheduler.rs`, `src/feeds/validation.rs`)
+3. **Feed Management, Fetching, Parsing & Scheduling** (`src/feeds/mod.rs`, `src/feeds/fetcher.rs`, `src/feeds/parser.rs`, `src/feeds/rules.rs`, `src/feeds/scheduler.rs`, `src/feeds/validation.rs`)
 4. **Article Normalization, Extraction, Sanitization & Storage** (`src/articles/mod.rs`, `src/articles/normalizer.rs`, `src/articles/extractor.rs`, `src/articles/sanitizer.rs`)
 5. **AI Processing** (`src/ai/`)
 6. **Edition Composition** (`src/editions/`)
 7. **Publication Export** (`src/export/`)
 8. **External Delivery (ElevenReader)** (`src/delivery/`)
-9. **Web Interface & HTTP Handlers** (`src/web/`, `templates/`, `static/`)
+9. **Activity Log & Notifications** (`src/events/`)
+10. **Web Interface & HTTP Handlers** (`src/web/`, `templates/`, `static/`)
 
 ---
 
@@ -99,13 +100,13 @@ Tokio coordinates asynchronous worker execution, but SQLite remains the authorit
 ## 7. Security Requirements
 
 * **Configuration Precedence**: Environment variables (`QUIRE_*`) always take precedence over SQLite `settings` table entries. When an environment variable is set, the web UI must display it as locked and refuse browser overrides.
-* **Secret Protection**: Never store `QUIRE_AI_API_KEY` or `QUIRE_ELEVENREADER_REFRESH_TOKEN` in the `settings` table, never log their values, and never expose them in HTML templates or JSON endpoints.
+* **Secret Protection**: Never store `QUIRE_AI_API_KEY`, `QUIRE_ELEVENREADER_REFRESH_TOKEN`, `QUIRE_NOTIFY_URL`, `QUIRE_NOTIFY_TOKEN`, or `QUIRE_AUTH_PASSWORD` in the `settings` table, never log their values, and never expose them in HTML templates or JSON endpoints.
 * **SSRF & Outbound HTTP Security**: Validate all feed, website, and article URLs (`src/feeds/validation.rs`, `src/feeds/fetcher.rs`). Allow only `http` and `https` schemes, forbid embedded URL credentials, and reject `localhost`, `.localhost`, `.local`, `.internal`, `metadata.google.internal`, and `instance-data`. Enforce a strict public-unicast IP allow-list (`is_public_unicast`) at four points: URL literals, every DNS resolution result inside the fetcher, every redirect target, and post-connect `response.remote_addr()` peer verification. Disable environment proxies (`.no_proxy()`), pin verified socket addresses into `reqwest`, and enforce HTTP and DNS timeouts on all outbound requests.
 * **CSRF Protection**: All state-changing browser `POST` endpoints must verify the double-submit `quire_csrf` cookie against the submitted `csrf_token` form field (`src/web/mod.rs`).
 * **Parameterized Queries**: Always use `sqlx` bind parameters (`?`). Never interpolate user input into SQL strings.
 * **Sanitized HTML**: All downloaded HTML and feed summaries must be sanitized via `src/articles/sanitizer.rs` before storage and before rendering in templates.
 * **Safe Error Responses**: Log internal database or I/O errors via `tracing::error!` and return generic error messages to HTTP clients.
-* **Network Exposure**: Until built-in authentication is added in a future phase, Quire's web interface must only be exposed on a trusted private LAN/homelab network or behind an authenticating reverse proxy. Do not trust `X-Forwarded-*` headers unless a trusted proxy is explicitly configured.
+* **Network Exposure**: The built-in login (`src/web/login.rs`) is optional HTTP Basic and must keep protecting every route except `/health`. Without it, the web interface must only be exposed on a trusted private LAN/homelab network or behind an authenticating reverse proxy. With it, use HTTPS outside a trusted network. Do not trust `X-Forwarded-*` headers unless a trusted proxy is explicitly configured.
 
 ---
 

@@ -240,6 +240,35 @@ struct ExistingArticleRow {
     extracted_content_type: String,
 }
 
+/// Condition on `articles a`: long enough for at least one of its feeds.
+pub(crate) const LONG_ENOUGH_SQL: &str = "(
+    a.word_count IS NULL
+    OR NOT EXISTS (
+        SELECT 1 FROM article_feed_sources ls
+        INNER JOIN feeds lf ON lf.id = ls.feed_id
+        WHERE ls.article_id = a.id AND lf.min_words > a.word_count
+    )
+    OR EXISTS (
+        SELECT 1 FROM article_feed_sources ls
+        INNER JOIN feeds lf ON lf.id = ls.feed_id
+        WHERE ls.article_id = a.id AND lf.min_words <= a.word_count
+    )
+)";
+
+/// Condition on `articles a`: from a feed with one of the tags in the JSON array bound
+/// as parameter `?param`. An empty array accepts every article.
+pub(crate) fn tagged_sql(param: u8) -> String {
+    format!(
+        "(json_array_length(?{param}) = 0 OR EXISTS (
+            SELECT 1 FROM article_feed_sources ts
+            INNER JOIN feeds tf ON tf.id = ts.feed_id
+            INNER JOIN json_each(?{param}) tag
+            WHERE ts.article_id = a.id
+              AND instr(', ' || lower(tf.tags) || ', ', ', ' || tag.value || ', ') > 0
+        ))"
+    )
+}
+
 pub(crate) fn generate_claim_token() -> String {
     let mut bytes = [0u8; 16];
     rand::rng().fill(&mut bytes);
@@ -893,6 +922,19 @@ pub async fn complete_extraction_job(
 ) -> AppResult<bool> {
     let job_owned = job.clone();
     let outcome_owned = outcome.clone();
+    let word_count = match outcome {
+        extractor::ExtractionResult::Completed { sanitized_html, .. } => {
+            let html = sanitized_html.clone();
+            tokio::task::spawn_blocking(move || {
+                normalizer::html_to_normalized_text(&html)
+                    .split(' ')
+                    .count() as i64
+            })
+            .await
+            .map_err(anyhow::Error::from)?
+        }
+        _ => 0,
+    };
     with_write_retry(pool, |tx| {
         let job = job_owned.clone();
         let outcome = outcome_owned.clone();
@@ -969,11 +1011,13 @@ pub async fn complete_extraction_job(
                         sqlx::query(
                             "UPDATE articles
                              SET extracted_content_type = 'html',
+                                 word_count = ?,
                                  last_successful_extraction_at = ?,
                                  extraction_error = NULL,
                                  next_extraction_retry_at = NULL
                              WHERE id = ?",
                         )
+                        .bind(word_count)
                         .bind(&now_str)
                         .bind(job.article_id)
                         .execute(&mut **tx)
@@ -983,6 +1027,7 @@ pub async fn complete_extraction_job(
                             "UPDATE articles
                              SET extracted_content = ?,
                                  extracted_content_type = 'html',
+                                 word_count = ?,
                                  content_hash = ?,
                                  last_successful_extraction_at = ?,
                                  extraction_error = NULL,
@@ -991,6 +1036,7 @@ pub async fn complete_extraction_job(
                              WHERE id = ?",
                         )
                         .bind(sanitized_html)
+                        .bind(word_count)
                         .bind(content_hash)
                         .bind(&now_str)
                         .bind(&now_str)

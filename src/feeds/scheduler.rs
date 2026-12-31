@@ -11,7 +11,9 @@ use tracing::{error, info, warn};
 
 use crate::ai::recover_interrupted_ai_jobs;
 use crate::ai::worker::AiWorker;
-use crate::articles::extractor::{ExtractionResult, fetch_and_extract_article_cancellable};
+use crate::articles::extractor::{
+    ExtractionResult, extract_from_feed_text, fetch_and_extract_article_cancellable,
+};
 use crate::articles::{
     self, ClaimedExtractionJob, claim_next_extraction_job, complete_extraction_job,
     enqueue_manual_article_extraction, prune_expired_articles, recover_interrupted_extractions,
@@ -25,10 +27,12 @@ use crate::delivery::{Delivery, recover_interrupted_deliveries};
 use crate::editions::recover_interrupted_editions;
 use crate::editions::worker::EditionWorker;
 use crate::error::{AppError, AppResult};
+use crate::events::notifier::Notifier;
 use crate::feeds::fetcher::{
     FetchErrorCategory, FetchOutcome, FetchRequestOptions, fetch_url_with_retries_cancellable,
 };
 use crate::feeds::parser::parse_feed_bytes_async;
+use crate::feeds::rules::extraction_rules;
 use crate::feeds::validation::{HostResolver, default_resolver};
 use crate::feeds::{
     CompleteFeedRunUpdate, Feed, claim_next_due_feed_fetch, complete_feed_fetch_run,
@@ -381,6 +385,15 @@ impl IngestionCoordinator {
         )
     }
 
+    pub fn notifier(&self) -> Notifier {
+        Notifier::new(
+            self.pool.clone(),
+            self.config.clone(),
+            self.wake_notify.clone(),
+            self.shutdown_tx.subscribe(),
+        )
+    }
+
     async fn run_retention_loop(&self) -> bool {
         let mut shutdown_rx = self.shutdown_tx.subscribe();
         while !*shutdown_rx.borrow() {
@@ -403,6 +416,7 @@ impl IngestionCoordinator {
     /// 4. AI worker loop, which only reads stored articles
     /// 5. Edition loop, which schedules and builds publications
     /// 6. Delivery loop, which sends finished editions to ElevenReader
+    /// 7. Notification loop, which sends logged events to ntfy or a webhook
     ///
     /// Both dispatchers poll every `poll_interval` (default 5s) or wake immediately
     /// on `notify_workers()`, re-read runtime concurrency limits before every claim,
@@ -416,6 +430,7 @@ impl IngestionCoordinator {
         let ai_wake = self.wake_notify.clone();
         let edition_worker = self.edition_worker();
         let delivery_worker = self.delivery_worker();
+        let notifier = self.notifier();
         let poll = poll_interval.min(Duration::from_secs(5));
 
         tokio::spawn(async move {
@@ -438,14 +453,16 @@ impl IngestionCoordinator {
 
             let edition_handle = tokio::spawn(edition_worker.run_loop(poll));
             let delivery_handle = tokio::spawn(delivery_worker.run_loop(poll));
+            let notify_handle = tokio::spawn(notifier.run_loop(poll));
 
-            let (f_res, e_res, r_res, a_res, ed_res, d_res) = tokio::join!(
+            let (f_res, e_res, r_res, a_res, ed_res, d_res, n_res) = tokio::join!(
                 feed_handle,
                 extract_handle,
                 retention_handle,
                 ai_handle,
                 edition_handle,
-                delivery_handle
+                delivery_handle,
+                notify_handle
             );
             let f_clean = f_res.unwrap_or(false);
             let e_clean = e_res.unwrap_or(false);
@@ -455,7 +472,8 @@ impl IngestionCoordinator {
                 && r_clean
                 && a_res.unwrap_or(false)
                 && ed_res.unwrap_or(false)
-                && d_res.unwrap_or(false);
+                && d_res.unwrap_or(false)
+                && n_res.unwrap_or(false);
 
             if clean {
                 info!("scheduler_stopped");
@@ -991,10 +1009,27 @@ impl IngestionCoordinator {
                 match parse_feed_bytes_async(bytes, content_type, final_url, effective_max_entries)
                     .await
                 {
-                    Ok(parsed) => {
-                        let total_duration = started.elapsed().as_millis() as u64;
+                    Ok(mut parsed) => {
                         let entries_seen = parsed.entries_seen;
-                        let entries_skipped = parsed.entries_skipped;
+                        let mut entries_skipped = parsed.entries_skipped;
+                        if feed.rules.has_keywords() {
+                            let rules = feed.rules.clone();
+                            let found = parsed.entries.len();
+                            let entries = std::mem::take(&mut parsed.entries);
+                            let kept = tokio::task::spawn_blocking(move || {
+                                let mut entries = entries;
+                                entries.retain(|entry| rules.accepts(entry));
+                                entries
+                            })
+                            .await;
+                            let Ok(kept) = kept else {
+                                error!(feed_id = feed.id, run_id, "Keyword rules panicked");
+                                return TaskEndReason::CompletionWriteFailed;
+                            };
+                            entries_skipped += found - kept.len();
+                            parsed.entries = kept;
+                        }
+                        let total_duration = started.elapsed().as_millis() as u64;
                         let entries_truncated = parsed.entries_truncated;
 
                         match complete_feed_fetch_run(
@@ -1231,15 +1266,27 @@ impl IngestionCoordinator {
             rt_cfg.fetch_retry_max_seconds,
         );
 
-        let cancel_rx = self.subscribe_shutdown();
-        let outcome = fetch_and_extract_article_cancellable(
-            &job.canonical_url,
-            job.description.as_deref(),
-            &options,
-            &self.resolver,
-            Some(cancel_rx),
-        )
-        .await;
+        let (use_feed_text, selector) = match extraction_rules(&self.pool, job.article_id).await {
+            Ok(rules) => rules,
+            Err(err) => {
+                error!(article_id = job.article_id, error = ?err, "Feed rules could not be read");
+                return TaskEndReason::CompletionWriteFailed;
+            }
+        };
+        let outcome = if use_feed_text {
+            extract_from_feed_text(&job.canonical_url, job.description.clone()).await
+        } else {
+            let cancel_rx = self.subscribe_shutdown();
+            fetch_and_extract_article_cancellable(
+                &job.canonical_url,
+                job.description.as_deref(),
+                selector.as_deref(),
+                &options,
+                &self.resolver,
+                Some(cancel_rx),
+            )
+            .await
+        };
 
         if let ExtractionResult::Failed {
             cancelled: true, ..

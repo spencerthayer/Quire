@@ -1,0 +1,27 @@
+<h3>Rules</h3>
+<div class="form-grid">
+    <div class="form-group">
+        <label for="allow_keywords">Required Keywords (optional)</label>
+        <textarea id="allow_keywords" name="allow_keywords" rows="2" maxlength="2000" aria-describedby="allow_keywords_help">{{ rules.allow_keywords }}</textarea>
+        <div class="form-help" id="allow_keywords_help">Comma-separated words or phrases. Only new entries that contain one in their title or feed text are stored.</div>
+    </div>
+    <div class="form-group">
+        <label for="block_keywords">Blocked Keywords (optional)</label>
+        <textarea id="block_keywords" name="block_keywords" rows="2" maxlength="2000" aria-describedby="block_keywords_help">{{ rules.block_keywords }}</textarea>
+        <div class="form-help" id="block_keywords_help">New entries that contain one are not stored, even if they contain a required keyword.</div>
+    </div>
+    <div class="form-group">
+        <label for="min_words">Minimum Length (words)</label>
+        <input id="min_words" name="min_words" type="number" min="0" max="100000" value="{{ form_min_words }}" aria-describedby="min_words_help">
+        <div class="form-help" id="min_words_help">Shorter articles stay in the library but are left out of editions, briefings, and automatic AI analysis. Keep 0 for languages written without spaces.</div>
+    </div>
+    <div class="form-group">
+        <label for="content_selector">Article Text Selector (optional)</label>
+        <input id="content_selector" name="content_selector" type="text" maxlength="500" placeholder="article .post-body" value="{{ rules.content_selector }}" aria-describedby="content_selector_help">
+        <div class="form-help" id="content_selector_help">CSS selector, for sites where the wrong text is extracted. Leave empty to detect the text automatically.</div>
+    </div>
+</div>
+<div class="checkbox-row">
+    <input id="use_feed_text" name="use_feed_text" type="checkbox" value="true" {% if rules.use_feed_text %}checked{% endif %}>
+    <label for="use_feed_text">Use the text in the feed instead of downloading each article (for feeds that contain full articles)</label>
+</div>

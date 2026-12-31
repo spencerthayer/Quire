@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+
+{% block title %}Activity | Quire{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <div>
+        <h1>Activity</h1>
+        <p>Finished editions, every delivery step, and feeds that fail 3 times in a row.</p>
+    </div>
+    {% if notify_ready %}
+    <form class="inline-form" method="post" action="/activity/test">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button class="btn btn-secondary" type="submit">Send Test Notification</button>
+    </form>
+    {% endif %}
+</div>
+
+{% match flash_message %}
+{% when Some with (msg) %}
+<div class="alert alert-success" role="status">{{ msg }}</div>
+{% when None %}
+{% endmatch %}
+
+<div class="card">
+    <h2>Recent Events</h2>
+    {% if !notify_ready %}
+    <p class="form-help">To receive these as notifications, set <span class="mono">QUIRE_NOTIFY_URL</span> to an ntfy topic or a webhook.</p>
+    {% endif %}
+    {% if events.is_empty() %}
+    <div class="empty-state">
+        <p>Nothing has happened yet.</p>
+    </div>
+    {% else %}
+    <div class="table-wrap">
+        <table>
+            <thead>
+                <tr>
+                    <th>Time</th>
+                    <th>Event</th>
+                    <th>Details</th>
+                    <th>Notification</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for event in events %}
+                <tr>
+                    <td class="mono">{{ event.created_display }}</td>
+                    <td><span class="badge {% if event.failure %}badge-danger{% else %}badge-disabled{% endif %}">{{ event.label }}</span></td>
+                    <td>{{ event.row.message }}</td>
+                    <td>
+                        {% match event.row.notify_status.as_deref() %}
+                        {% when Some("sent") %}Sent
+                        {% when Some("queued") %}Waiting
+                        {% when Some("failed") %}Failed
+                        {% when _ %}<span class="form-help">&mdash;</span>
+                        {% endmatch %}
+                        {% match event.row.notify_error %}
+                        {% when Some with (err) %}
+                        <div class="form-help">{{ err }}</div>
+                        {% when None %}
+                        {% endmatch %}
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% endif %}
+</div>
+{% endblock %}

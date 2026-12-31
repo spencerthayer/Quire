@@ -4,14 +4,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono_tz::Tz;
 use sqlx::{FromRow, SqlitePool};
 use tokio::sync::{Notify, watch};
 use tracing::{info, warn};
 
 use crate::ai::{self, AUTO_ANALYZE_DAYS, AiSettings};
+use crate::articles::LONG_ENOUGH_SQL;
 use crate::config::AppConfig;
 use crate::db::{self, with_write_retry};
-use crate::editions::{self, EditionSettings, QueuedEdition, utc_text};
+use crate::editions::profiles::{self, Profile};
+use crate::editions::{self, QueuedEdition, utc_text};
 use crate::error::{AppError, AppResult};
 use crate::export::{self, Publication, PublicationArticle};
 
@@ -77,22 +80,21 @@ impl EditionWorker {
     /// Returns whether one was built.
     pub async fn process_next(&self) -> AppResult<bool> {
         let db_settings = db::get_all_settings(&self.pool).await?;
-        let settings = EditionSettings::resolve(&self.config, &db_settings);
+        let timezone = self.config.edition_timezone(&db_settings);
         let ai = AiSettings::resolve(&self.config, &db_settings);
         let auto_ai = ai.auto_enabled && ai.endpoint.is_ok();
 
-        editions::enqueue_due_editions(
-            &self.pool,
-            &settings,
-            settings.briefing && auto_ai,
-            Utc::now(),
-        )
-        .await?;
+        editions::enqueue_due_editions(&self.pool, timezone, auto_ai, Utc::now()).await?;
         for edition in editions::list_queued_editions(&self.pool).await? {
-            if !self.is_ready(&edition, &ai, auto_ai).await? {
+            let profile = match edition.profile_id {
+                Some(id) => profiles::find_profile(&self.pool, id).await?,
+                None => None,
+            }
+            .unwrap_or_default();
+            if !self.is_ready(&edition, &profile, &ai, auto_ai).await? {
                 continue;
             }
-            return self.build(&edition, &settings).await;
+            return self.build(&edition, &profile, timezone).await;
         }
         Ok(false)
     }
@@ -100,6 +102,7 @@ impl EditionWorker {
     async fn is_ready(
         &self,
         edition: &QueuedEdition,
+        profile: &Profile,
         ai: &AiSettings,
         auto_ai: bool,
     ) -> AppResult<bool> {
@@ -109,9 +112,9 @@ impl EditionWorker {
             return Ok(true);
         }
 
-        // A manual edition uses what is there now.
-        if edition.trigger_type != "manual" {
-            let (unfinished,): (bool,) = sqlx::query_as(
+        // An on-demand edition uses what is there now.
+        if edition.scheduled {
+            let (unfinished,): (bool,) = sqlx::query_as(&format!(
                 "SELECT EXISTS (
                      SELECT 1 FROM articles a
                      WHERE a.discovered_at > ?1 AND a.discovered_at <= ?2
@@ -120,13 +123,13 @@ impl EditionWorker {
                                SELECT 1 FROM article_extraction_jobs e
                                WHERE e.article_id = a.id AND e.status IN ('queued', 'processing')
                            )
-                           OR (?3 AND a.discovered_at >= ?4 AND NOT EXISTS (
+                           OR (?3 AND a.discovered_at >= ?4 AND {LONG_ENOUGH_SQL} AND NOT EXISTS (
                                SELECT 1 FROM ai_jobs j
                                WHERE j.article_id = a.id AND j.status IN ('completed', 'failed')
                            ))
                        )
                  )",
-            )
+            ))
             .bind(&edition.window_start)
             .bind(&edition.window_end)
             .bind(auto_ai)
@@ -144,7 +147,7 @@ impl EditionWorker {
             return Ok(true);
         }
         let Some(briefing_id) = edition.briefing_id else {
-            self.request_briefing(edition, now).await?;
+            self.request_briefing(edition, profile, now).await?;
             return Ok(false);
         };
         let (active,): (bool,) = sqlx::query_as(
@@ -159,7 +162,12 @@ impl EditionWorker {
         Ok(!active)
     }
 
-    async fn request_briefing(&self, edition: &QueuedEdition, now: DateTime<Utc>) -> AppResult<()> {
+    async fn request_briefing(
+        &self,
+        edition: &QueuedEdition,
+        profile: &Profile,
+        now: DateTime<Utc>,
+    ) -> AppResult<()> {
         let covered = parse_utc(&edition.window_start).map_or(24, |start| {
             // Rounded up, so the first articles of the period are included.
             (now - start).num_minutes().div_euclid(60) + 1
@@ -167,8 +175,9 @@ impl EditionWorker {
         let hours = covered.clamp(1, 744) as u32;
         let edition_id = edition.id;
         with_write_retry(&self.pool, |tx| {
+            let (tags, min_words) = (profile.tags.clone(), profile.min_words);
             Box::pin(async move {
-                let briefing_id = ai::enqueue_briefing_in_tx(tx, hours).await?;
+                let briefing_id = ai::enqueue_briefing_in_tx(tx, hours, tags, min_words).await?;
                 sqlx::query("UPDATE editions SET briefing_id = ? WHERE id = ?")
                     .bind(briefing_id)
                     .bind(edition_id)
@@ -182,22 +191,32 @@ impl EditionWorker {
         Ok(())
     }
 
-    async fn build(&self, edition: &QueuedEdition, settings: &EditionSettings) -> AppResult<bool> {
-        let Some(count) = editions::compose_edition(&self.pool, edition, settings).await? else {
+    async fn build(
+        &self,
+        edition: &QueuedEdition,
+        profile: &Profile,
+        timezone: Tz,
+    ) -> AppResult<bool> {
+        let Some(count) = editions::compose_edition(&self.pool, edition, profile).await? else {
             return Ok(false);
         };
         if count == 0 {
             editions::fail_edition(
                 &self.pool,
                 edition.id,
-                "No full-text articles in this period match the edition settings.",
+                "No full-text articles in this period match the edition rules.",
                 false,
             )
             .await?;
+            self.wake.notify_waiters();
             return Ok(true);
         }
-        match self.write(edition, settings).await {
+        let deliver = profile.deliver
+            && edition.scheduled
+            && self.config.elevenreader_refresh_token.is_some();
+        match self.write(edition, timezone, count, deliver).await {
             Ok(()) => {
+                self.wake.notify_waiters();
                 info!(
                     edition_id = edition.id,
                     articles = count,
@@ -218,7 +237,13 @@ impl EditionWorker {
         }
     }
 
-    async fn write(&self, edition: &QueuedEdition, settings: &EditionSettings) -> AppResult<()> {
+    async fn write(
+        &self,
+        edition: &QueuedEdition,
+        timezone: Tz,
+        count: u64,
+        deliver: bool,
+    ) -> AppResult<()> {
         let rows: Vec<ArticleRow> = sqlx::query_as(
             "SELECT a.title, COALESCE(f.name, '(removed feed)') AS source, a.author,
                     a.published_at, a.canonical_url, an.summary, a.extracted_content
@@ -254,11 +279,11 @@ impl EditionWorker {
                     title: row.title,
                     source: row.source,
                     author: row.author,
-                    date: row.published_at.as_deref().and_then(parse_utc).map(|t| {
-                        t.with_timezone(&settings.timezone)
-                            .format("%B %-d, %Y")
-                            .to_string()
-                    }),
+                    date: row
+                        .published_at
+                        .as_deref()
+                        .and_then(parse_utc)
+                        .map(|t| t.with_timezone(&timezone).format("%B %-d, %Y").to_string()),
                     url: row.canonical_url,
                     summary: row.summary,
                     html: row.extracted_content,
@@ -271,8 +296,7 @@ impl EditionWorker {
             .await
             .map_err(anyhow::Error::from)?
             .map_err(AppError::Internal)?;
-        let deliver = settings.deliver && edition.trigger_type != "manual";
-        editions::complete_edition(&self.pool, edition.id, deliver).await
+        editions::complete_edition(&self.pool, edition.id, count, deliver).await
     }
 }
 
