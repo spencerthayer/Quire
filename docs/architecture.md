@@ -30,6 +30,8 @@ Quire is organized into focused internal modules within one crate:
 * **`src/editions/worker.rs`**: The edition loop. It queues due editions, waits for extraction, analysis, and briefings, and builds one edition at a time.
 * **`src/export/mod.rs`**: Writes a composed publication as EPUB 3 (`epub-builder`) and TXT. It does not access SQLite.
 * **`src/export/markup.rs`**: Rebuilds sanitized article HTML as strict XHTML and plain text.
+* **`src/delivery/mod.rs`** and **`src/delivery/worker.rs`**: The `Delivery` trait and the delivery queue in the `editions` table, one upload at a time.
+* **`src/delivery/elevenreader.rs`**: The unofficial ElevenReader client behind that trait. It exchanges the refresh token for an access token kept in memory and uploads the file. No proxies or redirects, and a 120 second timeout.
 * **`src/web/mod.rs`**: Axum router, Askama HTML templates, double-submit cookie CSRF protection, manual fetch and retry handlers, pagination/filtering, and `GET /health`.
 
 ## 3. Ingestion & Extraction Pipeline
@@ -77,7 +79,7 @@ SQLite Article Storage
 Browser Article Library (/articles & /articles/{id})
 ```
 
-## 4. SQLite Schema (`migrations/0001` through `0009`)
+## 4. SQLite Schema (`migrations/0001` through `0010`)
 
 All connections enforce `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL`, `PRAGMA foreign_keys = ON`, and a 10-second busy timeout. Write-then-read transactions that can hit `SQLITE_BUSY` go through `db::with_write_retry` (`BEGIN IMMEDIATE`, three attempts, 250 ms then 1 s, plus or minus 20 percent jitter).
 
@@ -131,6 +133,8 @@ One row per model request. The row is inserted with the worst-case cost in the s
 
 ### `editions` and `edition_articles`
 `editions` is also the durable build queue: `draft` (waiting), `generating`, `completed`, or `failed`. A unique index allows one scheduled edition of each kind per local date. `window_start` (exclusive) and `window_end` (inclusive) bound `discovered_at`. A scheduled window starts at the `window_end` of the last completed edition of its kind when that is at most seven periods old, otherwise one period earlier. Claiming an edition and storing its articles with their `position` is one transaction, so retention cannot remove an article during the build. Files are written to `{data_dir}/editions/edition-{id}.epub` and `.txt` under a temporary name and then renamed. A failed write is retried, up to 3 attempts. Startup requeues editions left in `generating`. A failed edition releases its articles. Scheduled editions wait up to 30 minutes for extraction and analysis, and any edition with a briefing waits up to 30 minutes for it. The edition is then built without whatever is missing.
+
+The `delivery_*` columns hold the delivery queue: NULL (not requested), `queued`, `sending`, `delivered`, or `failed`. `status` only describes the build, and its `delivered` value is unused. A finished scheduled edition is queued in the same update that completes it. Connection failures, HTTP 429, and HTTP 503 mean nothing was accepted, so they are retried after 5 to 80 minutes or `Retry-After`, up to 6 attempts. A timeout, another HTTP 5xx, a shutdown, or a crash during the upload may leave a copy in the library, so those deliveries fail with a message instead of being repeated.
 
 ### `feed_fetch_runs`
 Stores execution history per feed (`trigger_type`, `status`, `started_at`, `completed_at`, `duration_ms`, `http_status`, `entries_seen`, `entries_skipped`, `entries_truncated`, `articles_inserted`, `articles_updated`, `articles_unchanged`, `extraction_queued`, `error_category`, `error_message`). Automatically pruned to the most recent 100 runs per feed on completion.

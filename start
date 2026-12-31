@@ -161,6 +161,8 @@ services:
       # Compose fills these from .env otherwise; reviews must not spend money.
       QUIRE_AI_ENABLED: "false"
       QUIRE_AI_API_KEY: ""
+      # Reviews must not upload to a real account either.
+      QUIRE_ELEVENREADER_REFRESH_TOKEN: ""
     ports: !override
       - "${host_port}:8080"
 EOF

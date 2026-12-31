@@ -102,11 +102,11 @@ Combine selected articles and AI briefings into scheduled daily or weekly public
 Deliver generated publications automatically to ElevenReader for text-to-speech listening.
 
 ### Required Features
-* [ ] Experimental ElevenReader client module isolated behind a delivery trait.
-* [ ] Firebase token refresh flow exchanging `QUIRE_ELEVENREADER_REFRESH_TOKEN` for short-lived Bearer access tokens with in-memory expiry caching.
-* [ ] Automated upload of generated EPUB/TXT files to ElevenReader (`/v1/reader/reads/add/v2`).
-* [ ] Delivery status tracking on `editions` (`delivered` / `failed`), rate-limit backoff (`HTTP 429`), and bounded retry handling.
-* [ ] Clear UI status indicators and warnings noting that ElevenReader relies on an undocumented upstream API.
+* [x] Experimental ElevenReader client module isolated behind a delivery trait.
+* [x] Firebase token refresh flow exchanging `QUIRE_ELEVENREADER_REFRESH_TOKEN` for short-lived Bearer access tokens with in-memory expiry caching.
+* [x] Automated upload of generated EPUB/TXT files to ElevenReader (`/v1/reader/reads/add/v2`).
+* [x] Delivery status tracking on `editions` (`delivered` / `failed`), rate-limit backoff (`HTTP 429`), and bounded retry handling.
+* [x] Clear UI status indicators and warnings noting that ElevenReader relies on an undocumented upstream API.
 
 ### Optional Enhancements
 * [ ] ElevenReader library deduplication and cleanup of old daily editions.

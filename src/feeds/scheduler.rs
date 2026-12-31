@@ -19,6 +19,9 @@ use crate::articles::{
 };
 use crate::config::{AppConfig, RuntimeIngestionConfig};
 use crate::db;
+use crate::delivery::elevenreader::ElevenReader;
+use crate::delivery::worker::DeliveryWorker;
+use crate::delivery::{Delivery, recover_interrupted_deliveries};
 use crate::editions::recover_interrupted_editions;
 use crate::editions::worker::EditionWorker;
 use crate::error::{AppError, AppResult};
@@ -109,6 +112,7 @@ pub struct IngestionCoordinator {
     pool: SqlitePool,
     config: Arc<AppConfig>,
     resolver: Arc<dyn HostResolver>,
+    delivery: Option<Arc<dyn Delivery>>,
     wake_notify: Arc<Notify>,
     shutdown_tx: Arc<watch::Sender<bool>>,
 }
@@ -124,10 +128,17 @@ impl IngestionCoordinator {
         resolver: Arc<dyn HostResolver>,
     ) -> Self {
         let (shutdown_tx, _) = watch::channel(false);
+        let delivery = config.elevenreader_refresh_token.clone().and_then(|token| {
+            ElevenReader::new(token)
+                .map(|client| Arc::new(client) as Arc<dyn Delivery>)
+                .inspect_err(|err| error!(error = ?err, "ElevenReader client could not start"))
+                .ok()
+        });
         Self {
             pool,
             config,
             resolver,
+            delivery,
             wake_notify: Arc::new(Notify::new()),
             shutdown_tx: Arc::new(shutdown_tx),
         }
@@ -140,12 +151,20 @@ impl IngestionCoordinator {
         let recovered_extractions = recover_interrupted_extractions(&self.pool).await?;
         let recovered_ai_jobs = recover_interrupted_ai_jobs(&self.pool).await?;
         let recovered_editions = recover_interrupted_editions(&self.pool).await?;
-        if recovered_fetches + recovered_extractions + recovered_ai_jobs + recovered_editions > 0 {
+        let interrupted_deliveries = recover_interrupted_deliveries(&self.pool).await?;
+        if recovered_fetches
+            + recovered_extractions
+            + recovered_ai_jobs
+            + recovered_editions
+            + interrupted_deliveries
+            > 0
+        {
             info!(
                 recovered_fetches,
                 recovered_extractions,
                 recovered_ai_jobs,
                 recovered_editions,
+                interrupted_deliveries,
                 "Recovered interrupted background work on startup"
             );
         }
@@ -347,6 +366,21 @@ impl IngestionCoordinator {
         )
     }
 
+    /// Replace the delivery service, for tests.
+    pub fn set_delivery(&mut self, service: Arc<dyn Delivery>) {
+        self.delivery = Some(service);
+    }
+
+    pub fn delivery_worker(&self) -> DeliveryWorker {
+        DeliveryWorker::new(
+            self.pool.clone(),
+            self.config.clone(),
+            self.delivery.clone(),
+            self.wake_notify.clone(),
+            self.shutdown_tx.subscribe(),
+        )
+    }
+
     async fn run_retention_loop(&self) -> bool {
         let mut shutdown_rx = self.shutdown_tx.subscribe();
         while !*shutdown_rx.borrow() {
@@ -368,6 +402,7 @@ impl IngestionCoordinator {
     /// 3. Article retention loop (startup, hourly, and on `notify_workers()`)
     /// 4. AI worker loop, which only reads stored articles
     /// 5. Edition loop, which schedules and builds publications
+    /// 6. Delivery loop, which sends finished editions to ElevenReader
     ///
     /// Both dispatchers poll every `poll_interval` (default 5s) or wake immediately
     /// on `notify_workers()`, re-read runtime concurrency limits before every claim,
@@ -380,6 +415,7 @@ impl IngestionCoordinator {
         let ai_worker = self.ai_worker();
         let ai_wake = self.wake_notify.clone();
         let edition_worker = self.edition_worker();
+        let delivery_worker = self.delivery_worker();
         let poll = poll_interval.min(Duration::from_secs(5));
 
         tokio::spawn(async move {
@@ -401,19 +437,25 @@ impl IngestionCoordinator {
             let ai_handle = tokio::spawn(ai_worker.run_loop(poll, ai_wake));
 
             let edition_handle = tokio::spawn(edition_worker.run_loop(poll));
+            let delivery_handle = tokio::spawn(delivery_worker.run_loop(poll));
 
-            let (f_res, e_res, r_res, a_res, ed_res) = tokio::join!(
+            let (f_res, e_res, r_res, a_res, ed_res, d_res) = tokio::join!(
                 feed_handle,
                 extract_handle,
                 retention_handle,
                 ai_handle,
-                edition_handle
+                edition_handle,
+                delivery_handle
             );
             let f_clean = f_res.unwrap_or(false);
             let e_clean = e_res.unwrap_or(false);
             let r_clean = r_res.unwrap_or(false);
-            let clean =
-                f_clean && e_clean && r_clean && a_res.unwrap_or(false) && ed_res.unwrap_or(false);
+            let clean = f_clean
+                && e_clean
+                && r_clean
+                && a_res.unwrap_or(false)
+                && ed_res.unwrap_or(false)
+                && d_res.unwrap_or(false);
 
             if clean {
                 info!("scheduler_stopped");

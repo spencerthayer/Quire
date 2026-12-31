@@ -271,7 +271,8 @@ impl EditionWorker {
             .await
             .map_err(anyhow::Error::from)?
             .map_err(AppError::Internal)?;
-        editions::complete_edition(&self.pool, edition.id).await
+        let deliver = settings.deliver && edition.trigger_type != "manual";
+        editions::complete_edition(&self.pool, edition.id, deliver).await
     }
 }
 

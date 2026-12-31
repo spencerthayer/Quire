@@ -38,6 +38,13 @@
 
 <div class="card">
     <h2>Generated Editions ({{ editions.len() }})</h2>
+    <p class="form-help">
+        {% if delivery_ready %}
+        Sending to ElevenReader is experimental. It uses an unofficial API that can stop working at any time.
+        {% else %}
+        To send editions to ElevenReader, set <span class="mono">QUIRE_ELEVENREADER_REFRESH_TOKEN</span>. This is experimental and uses an unofficial API.
+        {% endif %}
+    </p>
     {% if editions.is_empty() %}
     <div class="empty-state">
         <p>No editions have been generated yet.</p>
@@ -51,6 +58,7 @@
                     <th>Articles</th>
                     <th>Status</th>
                     <th>Download</th>
+                    <th>ElevenReader</th>
                 </tr>
             </thead>
             <tbody>
@@ -82,6 +90,34 @@
                         </div>
                         {% else %}
                         <span class="form-help">&mdash;</span>
+                        {% endif %}
+                    </td>
+                    <td>
+                        {% match edition.delivery_status.as_deref() %}
+                        {% when Some("delivered") %}
+                        <span class="badge badge-enabled">Sent</span>
+                        {% when Some("queued") %}
+                        <span class="badge badge-disabled">Waiting</span>
+                        {% when Some("sending") %}
+                        <span class="badge badge-disabled">Sending</span>
+                        {% when Some("failed") %}
+                        <span class="badge badge-danger">Not sent</span>
+                        {% when _ %}
+                        {% if !delivery_ready || edition.output_file_path.is_none() %}
+                        <span class="form-help">&mdash;</span>
+                        {% endif %}
+                        {% endmatch %}
+                        {% match edition.delivery_error %}
+                        {% when Some with (err) %}
+                        <div class="form-help">{{ err }}</div>
+                        {% when None %}
+                        {% endmatch %}
+                        {% let sendable = edition.delivery_status.is_none() || edition.delivery_status.as_deref() == Some("failed") %}
+                        {% if delivery_ready && sendable && edition.output_file_path.is_some() %}
+                        <form method="post" action="/editions/{{ edition.id }}/deliver">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                            <button class="btn btn-secondary" type="submit" aria-label="Send {{ edition.title }} to ElevenReader">{% if edition.delivery_status.is_some() %}Try Again{% else %}Send{% endif %}</button>
+                        </form>
                         {% endif %}
                     </td>
                 </tr>

@@ -2,6 +2,7 @@ pub mod ai;
 pub mod articles;
 pub mod config;
 pub mod db;
+pub mod delivery;
 pub mod editions;
 pub mod error;
 pub mod export;

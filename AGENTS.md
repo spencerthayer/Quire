@@ -56,7 +56,7 @@ Keep the following responsibilities decoupled into separate modules so any exter
 5. **AI Processing** (`src/ai/`)
 6. **Edition Composition** (`src/editions/`)
 7. **Publication Export** (`src/export/`)
-8. **External Delivery (ElevenReader)** (`src/delivery/` when implemented in Phase 6)
+8. **External Delivery (ElevenReader)** (`src/delivery/`)
 9. **Web Interface & HTTP Handlers** (`src/web/`, `templates/`, `static/`)
 
 ---

@@ -38,7 +38,7 @@ pub const DEFAULT_FETCH_HISTORY_RETENTION: i64 = 100;
 // Phase 3 Library Defaults
 pub const DEFAULT_ARTICLE_RETENTION_DAYS: u32 = 0; // 0 keeps articles forever
 
-/// A nonsecret AI or edition setting. All of them share one code path, unlike the typed
+/// A nonsecret AI, edition, or delivery setting. All of them share one code path, unlike the typed
 /// ingestion settings above.
 pub struct SettingOption {
     pub key: &'static str,
@@ -48,7 +48,7 @@ pub struct SettingOption {
     pub default: &'static str,
 }
 
-pub const SETTING_OPTIONS: [SettingOption; 17] = [
+pub const SETTING_OPTIONS: [SettingOption; 19] = [
     SettingOption {
         key: "ai_enabled",
         env_var: "QUIRE_AI_ENABLED",
@@ -167,6 +167,20 @@ pub const SETTING_OPTIONS: [SettingOption; 17] = [
         label: "Briefing in Scheduled Editions",
         description: "Start each scheduled edition with an AI briefing. Needs automatic AI analysis and uses the AI budget.",
         default: "true",
+    },
+    SettingOption {
+        key: "elevenreader_auto",
+        env_var: "QUIRE_ELEVENREADER_AUTO",
+        label: "Send Scheduled Editions",
+        description: "Send each scheduled edition to ElevenReader when it is ready. Other editions are only sent when you click Send.",
+        default: "false",
+    },
+    SettingOption {
+        key: "elevenreader_format",
+        env_var: "QUIRE_ELEVENREADER_FORMAT",
+        label: "File Format",
+        description: "epub keeps chapters and links. txt contains no links.",
+        default: "epub",
     },
 ];
 
@@ -307,11 +321,11 @@ pub struct AppConfig {
     pub article_retention_days: u32,
     pub article_retention_days_source: ConfigSource,
 
-    // Phase 4 and 5 Configuration: the `SETTING_OPTIONS` that are set in the environment
+    // Phase 4 to 6 Configuration: the `SETTING_OPTIONS` that are set in the environment
     option_env: HashMap<&'static str, String>,
     pub ai_api_key: Option<SecretString>,
 
-    // Reserved Phase 6 Configuration
+    // Phase 6 Delivery Configuration
     pub elevenreader_refresh_token: Option<SecretString>,
 }
 
@@ -1034,8 +1048,10 @@ impl AppConfig {
                 editable_in_ui: source != ConfigSource::Environment,
                 phase_status: if option.key.starts_with("ai_") {
                     "Active (Phase 4)"
-                } else {
+                } else if option.key.starts_with("edition_") {
                     "Active (Phase 5)"
+                } else {
+                    "Active (Phase 6)"
                 },
             }
         }));
@@ -1074,7 +1090,7 @@ impl AppConfig {
                     ConfigSource::Default
                 },
                 editable_in_ui: false,
-                phase_status: "Reserved (Phase 6)",
+                phase_status: "Active (Phase 6)",
             },
         ]);
         settings
@@ -1105,9 +1121,17 @@ pub fn validate_option(option: &SettingOption, raw: &str) -> AppResult<String> {
             })
     };
     match option.key {
-        "ai_enabled" | "edition_daily_enabled" | "edition_weekly_enabled" | "edition_briefing" => {
-            Ok(parse_bool_setting(raw, label)?.to_string())
-        }
+        "ai_enabled"
+        | "edition_daily_enabled"
+        | "edition_weekly_enabled"
+        | "edition_briefing"
+        | "elevenreader_auto" => Ok(parse_bool_setting(raw, label)?.to_string()),
+        "elevenreader_format" => match raw.to_ascii_lowercase() {
+            format if format == "epub" || format == "txt" => Ok(format),
+            _ => Err(AppError::Validation(format!(
+                "{label} must be epub or txt."
+            ))),
+        },
         "edition_time" => NaiveTime::parse_from_str(raw, "%H:%M")
             .map(|t| t.format("%H:%M").to_string())
             .map_err(|_| {

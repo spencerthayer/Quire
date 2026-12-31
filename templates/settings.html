@@ -179,6 +179,11 @@
                     <option value="{{ p }}" {% if item.value == *p %}selected{% endif %}>{{ p }}</option>
                     {% endfor %}
                 </select>
+                {% else if item.key == "elevenreader_format" %}
+                <select id="{{ item.key }}" name="{{ item.key }}" {% if !item.editable_in_ui %}disabled{% endif %}>
+                    <option value="epub" {% if item.value == "epub" %}selected{% endif %}>EPUB</option>
+                    <option value="txt" {% if item.value == "txt" %}selected{% endif %}>TXT</option>
+                </select>
                 {% else if item.key == "edition_weekday" %}
                 <select id="{{ item.key }}" name="{{ item.key }}" {% if !item.editable_in_ui %}disabled{% endif %}>
                     {% for (day, label) in [("sun", "Sunday"), ("mon", "Monday"), ("tue", "Tuesday"), ("wed", "Wednesday"), ("thu", "Thursday"), ("fri", "Friday"), ("sat", "Saturday")] %}

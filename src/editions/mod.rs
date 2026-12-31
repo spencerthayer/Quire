@@ -31,6 +31,8 @@ pub struct EditionSettings {
     pub min_relevance: i64,
     /// Add a briefing to scheduled editions when automatic AI analysis is on.
     pub briefing: bool,
+    /// Send scheduled editions to ElevenReader.
+    pub deliver: bool,
 }
 
 impl EditionSettings {
@@ -52,6 +54,8 @@ impl EditionSettings {
             max_per_feed: number("edition_max_per_feed"),
             min_relevance: number("edition_min_relevance"),
             briefing: value("edition_briefing") == "true",
+            deliver: value("elevenreader_auto") == "true"
+                && config.elevenreader_refresh_token.is_some(),
         }
     }
 }
@@ -66,6 +70,8 @@ pub struct EditionRow {
     pub article_count: i64,
     pub output_file_path: Option<String>,
     pub last_error: Option<String>,
+    pub delivery_status: Option<String>,
+    pub delivery_error: Option<String>,
 }
 
 impl EditionRow {
@@ -80,7 +86,7 @@ impl EditionRow {
 const EDITION_SQL: &str = "
     SELECT e.id, e.title, e.publication_date, e.trigger_type, e.status,
            (SELECT COUNT(*) FROM edition_articles ea WHERE ea.edition_id = e.id) AS article_count,
-           e.output_file_path, e.last_error
+           e.output_file_path, e.last_error, e.delivery_status, e.delivery_error
     FROM editions e";
 
 pub async fn list_editions(pool: &SqlitePool, limit: i64) -> AppResult<Vec<EditionRow>> {
@@ -361,14 +367,17 @@ pub async fn compose_edition(
     .await
 }
 
-async fn complete_edition(pool: &SqlitePool, id: i64) -> AppResult<()> {
+/// Mark the files as ready, and queue their delivery in the same step when requested.
+async fn complete_edition(pool: &SqlitePool, id: i64, deliver: bool) -> AppResult<()> {
     sqlx::query(
         "UPDATE editions
          SET status = 'completed', output_file_path = ?, last_error = NULL,
+             delivery_status = CASE WHEN ? THEN 'queued' END,
              updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
          WHERE id = ? AND status = 'generating'",
     )
     .bind(format!("editions/{}.epub", file_stem(id)))
+    .bind(deliver)
     .bind(id)
     .execute(pool)
     .await?;
@@ -435,6 +444,7 @@ mod tests {
             max_per_feed: 5,
             min_relevance: 0,
             briefing: false,
+            deliver: false,
         }
     }
 

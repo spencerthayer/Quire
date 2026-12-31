@@ -32,12 +32,12 @@ Quire is developed in incremental phases (see [`docs/roadmap.md`](docs/roadmap.m
 | Configurable article retention and automatic cleanup (off by default) | **Implemented** | Phase 3 |
 | AI classification, relevance scoring, summaries, and briefings with spending limits (Ollama / OpenAI-compatible) | **Implemented** | Phase 4 |
 | Daily, weekly, and on-demand editions with EPUB 3 and TXT downloads | **Implemented** | Phase 5 |
-| Automated ElevenReader publication delivery | Planned | Phase 6 |
+| Delivery of editions to ElevenReader (experimental, unofficial API) | **Implemented** | Phase 6 |
 | Multi-profile schedules, per-source rules, and advanced automation | Planned | Phase 7 |
 
-> **Note on Current Scope**: Phases 1 to 5 are complete. Quire can build EPUB and TXT editions on a schedule or on demand, classify, score, and summarize articles with a local or hosted model, write briefings, search the article library, tag and prioritize feeds, delete old articles after a configurable number of days, subscribe to RSS/Atom feeds, poll them automatically or manually, deduplicate entries across feeds, extract and sanitize full article content (with summary fallback), and display articles and fetch diagnostics in the browser. ElevenReader delivery (Phase 6) is not yet active.
+> **Note on Current Scope**: Phases 1 to 6 are complete. Quire can build EPUB and TXT editions on a schedule or on demand, send them to ElevenReader, classify, score, and summarize articles with a local or hosted model, write briefings, search the article library, tag and prioritize feeds, delete old articles after a configurable number of days, subscribe to RSS/Atom feeds, poll them automatically or manually, deduplicate entries across feeds, extract and sanitize full article content (with summary fallback), and display articles and fetch diagnostics in the browser.
 
-> **Note on ElevenReader Integration**: ElevenReader does not currently publish an official public REST API for third-party document uploads. Quire's planned Phase 6 integration will rely on an experimental, undocumented Firebase token refresh and upload workflow unless an official ElevenLabs/ElevenReader API becomes available.
+> **Note on ElevenReader Integration**: ElevenReader does not currently publish an official public REST API for third-party document uploads. Quire's delivery relies on an experimental, undocumented Firebase token refresh and upload workflow that can stop working at any time.
 
 > **Security Notice**: Quire does not include built-in multiuser login authentication in Phase 2. Deploy Quire only on a trusted private homelab network or behind an authenticating reverse proxy (such as Authelia, Authentik, Pangolin, or Cloudflare Access). Do not expose an unauthenticated Quire instance directly to the public internet.
 
@@ -88,6 +88,25 @@ An edition collects articles into one EPUB and one plain-text file for reading o
 
 ---
 
+## ElevenReader Delivery (Experimental)
+
+Quire can upload editions to your ElevenReader library. ElevenLabs offers no official API for this, so it can stop working without notice.
+
+1. Sign in at [elevenreader.io](https://elevenreader.io), open the browser's developer console, and run:
+
+   ```js
+   JSON.parse(localStorage.getItem(Object.keys(localStorage).find(k => k.startsWith('firebase:authUser:')))).stsTokenManager.refreshToken
+   ```
+
+2. Set the result as `QUIRE_ELEVENREADER_REFRESH_TOKEN` and restart Quire. The token gives full access to your ElevenReader account, so treat it like a password. Quire never stores or displays it.
+3. Click **Send** next to an edition on `/editions`, or turn on **Send Scheduled Editions** in Settings.
+
+* **Retries**: When ElevenReader is unreachable or busy, Quire tries up to 6 times over about 2.5 hours. If an upload breaks off and may have arrived, Quire does not repeat it, because that could create a duplicate. Check your library, then click **Try Again** if it is missing.
+* **Limits**: ElevenReader accepts files of up to 500 pages. Lower the maximum number of articles if an edition is refused.
+* **Your responsibility**: ElevenReader's terms allow personal, non-commercial use and require that you have the right to upload the content.
+
+---
+
 ## Configuration Reference
 
 Configuration is resolved in strict priority order: **Environment variables (`QUIRE_*`)** > **SQLite `settings` table (`/settings` UI)** > **Compiled defaults**.
@@ -132,7 +151,9 @@ Configuration is resolved in strict priority order: **Environment variables (`QU
 | `QUIRE_EDITION_MAX_PER_FEED` | `5` | Active (Phase 5) | Maximum articles from one feed (`1..=100`) |
 | `QUIRE_EDITION_MIN_RELEVANCE` | `0` | Active (Phase 5) | Leave out articles that AI scored lower (`0..=100`) |
 | `QUIRE_EDITION_BRIEFING` | `true` | Active (Phase 5) | Start scheduled editions with an AI briefing when `QUIRE_AI_ENABLED` is on |
-| `QUIRE_ELEVENREADER_REFRESH_TOKEN` | *(empty)* | Reserved (Phase 6) | Secret Firebase refresh token (environment only; never displayed) |
+| `QUIRE_ELEVENREADER_REFRESH_TOKEN` | *(empty)* | Active (Phase 6) | Secret Firebase refresh token (environment only; never displayed) |
+| `QUIRE_ELEVENREADER_AUTO` | `false` | Active (Phase 6) | Send scheduled editions to ElevenReader automatically |
+| `QUIRE_ELEVENREADER_FORMAT` | `epub` | Active (Phase 6) | File to send: `epub` or `txt` |
 
 ---
 

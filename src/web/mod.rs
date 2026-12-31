@@ -25,6 +25,7 @@ use crate::config::{
     validate_retention_days, validate_timeout_seconds, validate_timezone,
 };
 use crate::db::{self, DashboardCounts, DbHealth};
+use crate::delivery;
 use crate::editions::{self, EditionRow, EditionSettings};
 use crate::error::{AppError, AppResult};
 use crate::feeds::scheduler::{IngestionCoordinator, ManualTriggerOutcome};
@@ -92,6 +93,7 @@ pub fn create_router(state: AppState) -> Router {
         )
         .route("/editions", get(editions_page).post(create_edition_handler))
         .route("/editions/{id}/{format}", get(download_edition_handler))
+        .route("/editions/{id}/deliver", post(deliver_edition_handler))
         .route(
             "/settings",
             get(settings_page).post(update_settings_handler),
@@ -1110,6 +1112,7 @@ struct EditionsTemplate {
     active_nav: &'static str,
     editions: Vec<EditionRow>,
     schedule: String,
+    delivery_ready: bool,
     ai_ready: bool,
     csrf_token: String,
     flash_message: Option<String>,
@@ -1136,6 +1139,7 @@ async fn editions_page(
         active_nav: "editions",
         editions: editions::list_editions(&state.db, 50).await?,
         schedule,
+        delivery_ready: state.config.elevenreader_refresh_token.is_some(),
         ai_ready: AiSettings::resolve(&state.config, &db_settings)
             .endpoint
             .is_ok(),
@@ -1170,6 +1174,27 @@ async fn create_edition_handler(
         .await?;
     state.coordinator.notify_workers();
     Ok(Redirect::to("/editions?msg=edition_queued").into_response())
+}
+
+async fn deliver_edition_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Form(form): Form<CsrfOnlyPayload>,
+) -> AppResult<Response> {
+    verify_csrf(&headers, &form.csrf_token)?;
+    if state.config.elevenreader_refresh_token.is_none() {
+        return Err(AppError::Conflict(
+            "Set QUIRE_ELEVENREADER_REFRESH_TOKEN and restart Quire first.".to_string(),
+        ));
+    }
+    let msg = if delivery::enqueue_delivery(&state.db, id).await? {
+        state.coordinator.notify_workers();
+        "delivery_queued"
+    } else {
+        "delivery_already_requested"
+    };
+    Ok(Redirect::to(&format!("/editions?msg={msg}")).into_response())
 }
 
 async fn download_edition_handler(
@@ -1239,7 +1264,7 @@ struct SettingsTemplate {
     fetch_max_attempts_locked: bool,
     form_article_retention_days: String,
     article_retention_days_locked: bool,
-    option_groups: [(&'static str, &'static str, Vec<ResolvedSetting>); 2],
+    option_groups: [(&'static str, &'static str, Vec<ResolvedSetting>); 3],
 }
 
 async fn settings_page(
@@ -1690,6 +1715,11 @@ fn build_settings_template(
                 "Editions contain full-text articles only. Summary-only articles are left out.",
                 options("edition_"),
             ),
+            (
+                "ElevenReader (Experimental)",
+                "Uses an unofficial ElevenReader API that can stop working at any time. The sign-in token can only be set with QUIRE_ELEVENREADER_REFRESH_TOKEN.",
+                options("elevenreader_"),
+            ),
         ],
         settings: resolved,
         csrf_token,
@@ -1722,6 +1752,12 @@ fn map_flash_code(code: Option<&str>) -> Option<String> {
         }
         Some("edition_queued") => {
             Some("Edition queued. Refresh this page in a moment.".to_string())
+        }
+        Some("delivery_queued") => {
+            Some("Sending to ElevenReader. Refresh this page in a moment.".to_string())
+        }
+        Some("delivery_already_requested") => {
+            Some("This edition was already sent or is being sent.".to_string())
         }
         Some("settings_saved") => Some("Database settings saved.".to_string()),
         _ => None,
