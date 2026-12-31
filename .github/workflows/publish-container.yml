@@ -20,6 +20,12 @@ env:
   IMAGE: ghcr.io/${{ github.repository_owner }}/quire
 
 jobs:
+  test:
+    name: Test
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
   build:
     name: Build and Test Image (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
@@ -100,7 +106,7 @@ jobs:
 
   publish:
     name: Publish Multi-Arch Image (GHCR)
-    needs: build
+    needs: [test, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
